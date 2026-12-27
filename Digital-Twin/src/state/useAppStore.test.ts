@@ -1,8 +1,18 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { NodeIO } from '@gltf-transform/core';
 import { beforeEach, describe, expect, it } from 'vitest';
+import { buildPlacementsFromManifest, validateManifest } from '../cad/CadImportManager';
 import { eulerDegToQuat, localToWorldTransform } from '../core/assembly/transforms';
-import { computeJointOutput } from '../core/kinematics/KinematicsEngine';
+import {
+  computeEndEffectorWorldPose,
+  computeForwardKinematics,
+  computeJointOutput,
+  createRevADefaultJoints,
+} from '../core/kinematics/KinematicsEngine';
 import { createInitialState, useAppStore } from './useAppStore';
-import type { ComponentPlacement } from '../core/types';
+import type { ComponentPlacement, PartLocalBounds } from '../core/types';
 
 function makePlacement(
   id: string,
@@ -259,5 +269,242 @@ describe('Phase 3 assembly editor store actions', () => {
       4,
     );
     expect(s3.jointWarnings.J2).toMatch(/max limit/i);
+  });
+});
+
+describe('IK store actions (rev_A)', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const manifestPath = path.resolve(
+    __dirname,
+    '../../public/models/current_assembly/rev_A/manifest.json',
+  );
+
+  beforeEach(() => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
+    const { placements, rootIds, childrenByParent } = buildPlacementsFromManifest(manifest);
+    const init = createInitialState();
+    const defaults = createRevADefaultJoints(placements);
+    useAppStore.setState({
+      ...init,
+      cadStatus: 'loaded',
+      manifest,
+      components: placements,
+      rootComponentIds: rootIds,
+      childrenByParent,
+      joints: { ...init.joints, ...defaults },
+    });
+  });
+
+  it('enables IK without jumping the arm and switches to the IK tab', () => {
+    const before = useAppStore.getState();
+    const j1Before = before.joints.J1.motorAngleRad;
+    const j2Before = before.joints.J2.motorAngleRad;
+
+    before.setIkEnabled(true);
+    const after = useAppStore.getState();
+    expect(after.ikEnabled).toBe(true);
+    expect(after.motionTab).toBe('ik');
+    expect(after.ikEndEffector?.componentId).toBe('current_assembly/shoulder_assembly/2020');
+    expect(after.ikTargetWorld).not.toBeNull();
+    expect(after.joints.J1.motorAngleRad).toBe(j1Before);
+    expect(after.joints.J2.motorAngleRad).toBe(j2Before);
+  });
+
+  it('solves live IK targets, stops motor simulation, and never mutates Layer 2 placements', () => {
+    const DEG = Math.PI / 180;
+    const init = useAppStore.getState();
+    const placementSnapshot = JSON.stringify(init.components);
+
+    // Compute a reachable target at (J1=25°, J2=-20°)
+    const targetJoints = {
+      ...init.joints,
+      J1: { ...init.joints.J1, motorAngleRad: 25 * DEG * 11 },
+      J2: { ...init.joints.J2, motorAngleRad: -20 * DEG * 22 },
+    };
+    const fk = computeForwardKinematics(init.components, targetJoints, init.transmissions);
+    const ee = { componentId: 'current_assembly/shoulder_assembly/2020', localOffset: [0, 0, 0] as [number, number, number] };
+    const targetPos = computeEndEffectorWorldPose(init.components, fk.effectiveLocalTransforms, ee)!.position;
+
+    init.setIkEnabled(true);
+    useAppStore.getState().setJointRunning('J1', true);
+    expect(useAppStore.getState().runningJoints.J1).toBe(true);
+
+    useAppStore.getState().setIkTargetWorld(targetPos, { solve: true, multiStart: true });
+    const solved = useAppStore.getState();
+
+    expect(solved.runningJoints.J1).toBe(false);
+    expect(solved.ikLastResult?.status).toBe('reached');
+    expect(solved.ikLastResult?.positionErrorM).toBeLessThan(0.0005);
+    expect(JSON.stringify(solved.components)).toBe(placementSnapshot);
+  });
+
+  it('defaults to analytical 2-DOF solver, switches branches, and supports numerical fallback', () => {
+    const DEG = Math.PI / 180;
+    const init = useAppStore.getState();
+    expect(init.ikSolverMode).toBe('analytical_2dof');
+
+    const targetJoints = {
+      ...init.joints,
+      J1: { ...init.joints.J1, motorAngleRad: 35 * DEG * 11 },
+      J2: { ...init.joints.J2, motorAngleRad: -25 * DEG * 22 },
+    };
+    const fk = computeForwardKinematics(init.components, targetJoints, init.transmissions);
+    const ee = {
+      componentId: 'current_assembly/shoulder_assembly/2020',
+      localOffset: [0, 0, 0] as [number, number, number],
+    };
+    const targetPos = computeEndEffectorWorldPose(init.components, fk.effectiveLocalTransforms, ee)!
+      .position;
+
+    init.setIkEnabled(true);
+    useAppStore.getState().setIkTargetWorld(targetPos, { solve: true });
+    const aRes = useAppStore.getState().ikLastResult!;
+    expect(aRes.solverUsed).toBe('analytical_2dof');
+    expect(aRes.iterations).toBe(0);
+    expect(aRes.branches).toHaveLength(2);
+
+    useAppStore.getState().setIkBranchPreference(0);
+    const b0 = useAppStore.getState();
+    const b0Out = [
+      computeJointOutput(b0.joints.J1, b0.transmissions).outputAngleRad,
+      computeJointOutput(b0.joints.J2, b0.transmissions).outputAngleRad,
+    ];
+    expect(b0.ikLastResult?.selectedBranchIndex).toBe(0);
+    expect(b0.ikLastResult?.positionErrorM).toBeLessThan(0.0005);
+
+    useAppStore.getState().setIkBranchPreference(1);
+    const b1 = useAppStore.getState();
+    const b1Out = [
+      computeJointOutput(b1.joints.J1, b1.transmissions).outputAngleRad,
+      computeJointOutput(b1.joints.J2, b1.transmissions).outputAngleRad,
+    ];
+    expect(b1.ikLastResult?.selectedBranchIndex).toBe(1);
+    expect(b1.ikLastResult?.positionErrorM).toBeLessThan(0.0005);
+    expect(Math.abs(b0Out[0] - b1Out[0]) + Math.abs(b0Out[1] - b1Out[1])).toBeGreaterThan(0.5);
+
+    // Switch to numerical DLS mode
+    useAppStore.getState().setIkSolverMode('numerical_dls');
+    useAppStore.getState().solveIkToTarget(targetPos, { multiStart: true });
+    const nRes = useAppStore.getState().ikLastResult!;
+    expect(nRes.solverUsed).toBe('numerical_dls');
+    expect(nRes.status).toBe('reached');
+  });
+});
+
+describe('Collision detection store integration (rev_A)', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const revADir = path.resolve(__dirname, '../../public/models/current_assembly/rev_A');
+  const manifestPath = path.join(revADir, 'manifest.json');
+  const glbPath = path.join(revADir, 'model.glb');
+
+  async function seedWithRealBounds() {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
+    const { placements, rootIds, childrenByParent } = buildPlacementsFromManifest(manifest);
+    const io = new NodeIO();
+    const doc = await io.read(glbPath);
+    const localBounds: Record<string, PartLocalBounds> = {};
+    for (const node of doc.getRoot().listNodes()) {
+      const mesh = node.getMesh();
+      if (!mesh) continue;
+      let minX = Infinity, minY = Infinity, minZ = Infinity;
+      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
+      for (const prim of mesh.listPrimitives()) {
+        const pos = prim.getAttribute('POSITION');
+        const arr = pos?.getArray();
+        if (!arr) continue;
+        for (let i = 0; i < arr.length; i += 3) {
+          if (arr[i] < minX) minX = arr[i];
+          if (arr[i] > maxX) maxX = arr[i];
+          if (arr[i + 1] < minY) minY = arr[i + 1];
+          if (arr[i + 1] > maxY) maxY = arr[i + 1];
+          if (arr[i + 2] < minZ) minZ = arr[i + 2];
+          if (arr[i + 2] > maxZ) maxZ = arr[i + 2];
+        }
+      }
+      if (minX <= maxX) {
+        localBounds[node.getName()] = {
+          center: [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5],
+          halfExtents: [(maxX - minX) * 0.5, (maxY - minY) * 0.5, (maxZ - minZ) * 0.5],
+        };
+      }
+    }
+
+    const init = createInitialState();
+    const defaults = createRevADefaultJoints(placements);
+    useAppStore.setState({
+      ...init,
+      cadStatus: 'loaded',
+      manifest,
+      components: placements,
+      partLocalBounds: localBounds,
+      rootComponentIds: rootIds,
+      childrenByParent,
+      joints: { ...init.joints, ...defaults },
+    });
+    useAppStore.getState().recomputeCollisionBaseline();
+  }
+
+  it('blocks colliding FK moves and stops motor simulation in stop mode', async () => {
+    const DEG = Math.PI / 180;
+    await seedWithRealBounds();
+    expect(useAppStore.getState().collisionReport.hasCollision).toBe(false);
+
+    // Direct FK move to J2 = 90° (real self-collision with base) is blocked
+    useAppStore.getState().setJointOutputAngleRad('J2', 90 * DEG);
+    const afterDirect = useAppStore.getState();
+    expect(afterDirect.collisionReport.hasCollision).toBe(true);
+    expect(
+      computeJointOutput(afterDirect.joints.J2, afterDirect.transmissions).outputAngleRad / DEG,
+    ).toBeCloseTo(0, 4);
+    expect(afterDirect.jointWarnings.J2).toMatch(/collision/i);
+
+    // Start motor from J2 = 50° moving toward 90° -> stops on collision
+    useAppStore.getState().setJointOutputAngleRad('J2', 40 * DEG);
+    useAppStore.getState().setJointMotorVelocityRad('J2', 22 * 40 * DEG);
+    useAppStore.getState().setJointRunning('J2', true);
+    useAppStore.getState().stepSimulation(1.0); // would step to 80° (collides!)
+    const afterStep = useAppStore.getState();
+    expect(afterStep.runningJoints.J2).toBe(false);
+    expect(afterStep.collisionReport.hasCollision).toBe(true);
+  });
+
+  it('allows warning-only motion and allows escaping out of collision in stop mode', async () => {
+    const DEG = Math.PI / 180;
+    await seedWithRealBounds();
+
+    useAppStore.getState().setCollisionBehavior('warn');
+    useAppStore.getState().setJointOutputAngleRad('J2', 90 * DEG);
+    const warned = useAppStore.getState();
+    expect(
+      computeJointOutput(warned.joints.J2, warned.transmissions).outputAngleRad / DEG,
+    ).toBeCloseTo(90, 4);
+    expect(warned.collisionReport.hasCollision).toBe(true);
+
+    // Switch back to stop mode and escape back to 0°
+    useAppStore.getState().setCollisionBehavior('stop');
+    useAppStore.getState().setJointOutputAngleRad('J2', 0);
+    const escaped = useAppStore.getState();
+    expect(
+      computeJointOutput(escaped.joints.J2, escaped.transmissions).outputAngleRad / DEG,
+    ).toBeCloseTo(0, 4);
+    expect(escaped.collisionReport.hasCollision).toBe(false);
+  });
+
+  it('never blocks live hardware telemetry even in stop mode, while still flagging collision', async () => {
+    const DEG = Math.PI / 180;
+    await seedWithRealBounds();
+    useAppStore.getState().setCollisionBehavior('stop');
+    useAppStore.getState().setHardwareTargetJoint('J2');
+    useAppStore.getState().setHardwareEncoderSide('output');
+    useAppStore.getState().applyHardwareTelemetry({
+      cumulative: 90,
+      joint1: 90,
+      timestamp: Date.now(),
+    });
+    const afterHw = useAppStore.getState();
+    expect(
+      computeJointOutput(afterHw.joints.J2, afterHw.transmissions).outputAngleRad / DEG,
+    ).toBeCloseTo(90, 4);
+    expect(afterHw.collisionReport.hasCollision).toBe(true);
   });
 });

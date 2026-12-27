@@ -31,6 +31,11 @@ export function Toolbar() {
   const setCameraMode = useAppStore((s) => s.setCameraMode);
   const toggleGrid = useAppStore((s) => s.toggleGrid);
   const toggleAxes = useAppStore((s) => s.toggleAxes);
+  const ikEnabled = useAppStore((s) => s.ikEnabled);
+  const setIkEnabled = useAppStore((s) => s.setIkEnabled);
+  const collisionEnabled = useAppStore((s) => s.collisionEnabled);
+  const collisionHasHit = useAppStore((s) => s.collisionReport.hasCollision);
+  const setCollisionEnabled = useAppStore((s) => s.setCollisionEnabled);
   const setTransformMode = useAppStore((s) => s.setTransformMode);
   const setTransformSpace = useAppStore((s) => s.setTransformSpace);
   const requestView = useAppStore((s) => s.requestView);
@@ -45,7 +50,7 @@ export function Toolbar() {
 
   const handleImportGlb = async (file: File) => {
     try {
-      const { sceneRoot, displayName } = await parseExtraGlbFile(file);
+      const { sceneRoot, displayName, localBounds } = await parseExtraGlbFile(file);
       const slug =
         displayName
           .toLowerCase()
@@ -54,7 +59,7 @@ export function Toolbar() {
       const nodeId = `extra/${slug}_${Date.now().toString(36)}`;
       const parentId = rootIds[0] ?? null;
       getSceneManager()?.mountExtraComponent(nodeId, parentId, sceneRoot);
-      addExtraComponent(nodeId, displayName, parentId, file.name);
+      addExtraComponent(nodeId, displayName, parentId, file.name, localBounds);
     } catch (err) {
       setStatusMessage(err instanceof Error ? err.message : String(err));
     }
@@ -145,6 +150,30 @@ export function Toolbar() {
           </button>
           <button type="button" className={showAxes ? 'active' : ''} onClick={toggleAxes}>
             Axes
+          </button>
+          <button
+            type="button"
+            disabled={cadStatus !== 'loaded'}
+            className={ikEnabled ? 'active' : ''}
+            onClick={() => setIkEnabled(!ikEnabled)}
+            title="Toggle interactive Inverse Kinematics target gizmo"
+          >
+            IK Mode
+          </button>
+          <button
+            type="button"
+            disabled={cadStatus !== 'loaded'}
+            className={
+              collisionEnabled
+                ? collisionHasHit
+                  ? 'btn-collision-alert'
+                  : 'active'
+                : ''
+            }
+            onClick={() => setCollisionEnabled(!collisionEnabled)}
+            title="Toggle real-time collision detection while moving"
+          >
+            Collision{collisionEnabled && collisionHasHit ? ' !' : ''}
           </button>
         </div>
 

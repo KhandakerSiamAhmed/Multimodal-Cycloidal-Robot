@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import {
   BlackBoxTransmissionModel,
+  radPerSecToRpm,
+  rpmToRadPerSec,
   wrapAngleDeg,
 } from './TransmissionModel';
 
@@ -68,5 +70,12 @@ describe('BlackBoxTransmissionModel', () => {
         zeroOffsetRad: 0,
       }),
     ).toThrow(/ratio/i);
+  });
+
+  it('converts motor speed accurately between rad/s and RPM', () => {
+    expect(radPerSecToRpm(Math.PI / 2)).toBeCloseTo(15, 6);
+    expect(rpmToRadPerSec(15)).toBeCloseTo(Math.PI / 2, 6);
+    expect(radPerSecToRpm(rpmToRadPerSec(-33.5))).toBeCloseTo(-33.5, 6);
+    expect(rpmToRadPerSec(0)).toBe(0);
   });
 });

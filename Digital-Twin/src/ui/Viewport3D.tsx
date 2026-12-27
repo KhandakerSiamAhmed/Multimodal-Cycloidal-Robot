@@ -5,7 +5,11 @@ import {
   loadAutosave,
   saveAutosave,
 } from '../core/config/ConfigurationManager';
-import { computeForwardKinematics, JOINT_ORDER } from '../core/kinematics/KinematicsEngine';
+import {
+  computeEndEffectorWorldPose,
+  computeForwardKinematics,
+  JOINT_ORDER,
+} from '../core/kinematics/KinematicsEngine';
 import { registerSceneManager } from '../scene/sceneBridge';
 import { SceneManager } from '../scene/SceneManager';
 import { useAppStore } from '../state/useAppStore';
@@ -26,6 +30,15 @@ export function Viewport3D() {
   const joints = useAppStore((s) => s.joints);
   const transmissions = useAppStore((s) => s.transmissions);
   const runningJoints = useAppStore((s) => s.runningJoints);
+  const motionTab = useAppStore((s) => s.motionTab);
+  const ikEnabled = useAppStore((s) => s.ikEnabled);
+  const ikEndEffector = useAppStore((s) => s.ikEndEffector);
+  const ikTargetWorld = useAppStore((s) => s.ikTargetWorld);
+  const ikLastResult = useAppStore((s) => s.ikLastResult);
+  const collisionEnabled = useAppStore((s) => s.collisionEnabled);
+  const collisionBehavior = useAppStore((s) => s.collisionBehavior);
+  const collisionReport = useAppStore((s) => s.collisionReport);
+  const setCollisionBehavior = useAppStore((s) => s.setCollisionBehavior);
   const cadStatus = useAppStore((s) => s.cadStatus);
   const cadError = useAppStore((s) => s.cadError);
   const activeAssetUrl = useAppStore((s) => s.activeAssetUrl);
@@ -54,6 +67,16 @@ export function Viewport3D() {
       },
       onCommit: (nodeId, transform) => {
         useAppStore.getState().setComponentLocalTransform(nodeId, transform, true);
+      },
+    });
+    manager.setIkCallbacks({
+      onTargetDrag: (worldPos) => {
+        const s = useAppStore.getState();
+        s.setIkTargetWorld(worldPos, { solve: s.ikLiveSolve, multiStart: false });
+      },
+      onTargetCommit: (worldPos) => {
+        const s = useAppStore.getState();
+        s.setIkTargetWorld(worldPos, { solve: s.ikLiveSolve, multiStart: false });
       },
     });
 
@@ -105,7 +128,13 @@ export function Viewport3D() {
       .then((asset) => {
         if (cancelled) return;
         manager.mountAssembly(asset.sceneRoot, asset.nodeMap);
-        setCadLoaded(asset.manifest, asset.placements, asset.rootIds, asset.childrenByParent);
+        setCadLoaded(
+          asset.manifest,
+          asset.placements,
+          asset.rootIds,
+          asset.childrenByParent,
+          asset.partLocalBounds,
+        );
 
         if (previousConfig) {
           const res = useAppStore.getState().requestApplyConfig(previousConfig);
@@ -118,6 +147,8 @@ export function Viewport3D() {
             }
           }
           useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+          useAppStore.getState().initDefaultIkEndEffector();
+          useAppStore.getState().recomputeCollisionBaseline();
           return;
         }
 
@@ -135,8 +166,12 @@ export function Viewport3D() {
             }
           }
           useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+          useAppStore.getState().initDefaultIkEndEffector();
+          useAppStore.getState().recomputeCollisionBaseline();
         } else {
           useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+          useAppStore.getState().initDefaultIkEndEffector();
+          useAppStore.getState().recomputeCollisionBaseline();
           selectComponent(null);
         }
       })
@@ -216,6 +251,12 @@ export function Viewport3D() {
     [components, joints, transmissions],
   );
 
+  // Compute live End-Effector TCP pose in world frame
+  const tcpPose = useMemo(
+    () => computeEndEffectorWorldPose(components, fk.effectiveLocalTransforms, ikEndEffector),
+    [components, fk, ikEndEffector],
+  );
+
   // Motor simulation RAF loop (runs ONLY while at least one motor is active)
   const anyMotorRunning = JOINT_ORDER.some((jid) => runningJoints[jid]);
   useEffect(() => {
@@ -239,7 +280,26 @@ export function Viewport3D() {
   }, [cadStatus, components, fk, showJointAxes]);
 
   useEffect(() => {
+    if (cadStatus !== 'loaded') return;
+    managerRef.current?.setIkVisuals({
+      visible: ikEnabled || motionTab === 'ik',
+      gizmoActive: ikEnabled,
+      tcpWorld: tcpPose?.position ?? null,
+      targetWorld: ikTargetWorld,
+      reachable: ikLastResult?.reachable ?? null,
+    });
+  }, [cadStatus, ikEnabled, motionTab, tcpPose, ikTargetWorld, ikLastResult]);
+
+  useEffect(() => {
+    if (cadStatus !== 'loaded') return;
+    managerRef.current?.setCollidingNodes(
+      collisionEnabled ? collisionReport.collidingComponentIds : [],
+    );
+  }, [cadStatus, collisionEnabled, collisionReport]);
+
+  useEffect(() => {
     managerRef.current?.setSelected(selectedComponentId);
+    if (ikEnabled) return;
     const comp = selectedComponentId ? components[selectedComponentId] : undefined;
     const canEdit = Boolean(comp && !comp.locked && comp.visible);
     managerRef.current?.setTransformGizmo(
@@ -248,7 +308,9 @@ export function Viewport3D() {
       selectedComponentId,
       canEdit,
     );
-  }, [selectedComponentId, transformMode, transformSpace, components]);
+  }, [selectedComponentId, transformMode, transformSpace, components, ikEnabled]);
+
+  const topContact = collisionReport.contacts[0];
 
   return (
     <main className="viewport">
@@ -260,6 +322,29 @@ export function Viewport3D() {
           <button type="button" className="btn-retry" onClick={triggerCadReload}>
             Retry
           </button>
+        </div>
+      )}
+      {collisionEnabled && collisionReport.hasCollision && topContact && (
+        <div className="viewport-collision-banner" role="alert">
+          <span className="collision-badge">
+            {collisionBehavior === 'stop' ? 'Motion Blocked' : 'Collision Warning'}
+          </span>
+          <span className="collision-detail">
+            {topContact.componentAName} ↔ {topContact.componentBName} (
+            {(topContact.penetrationM * 1000).toFixed(1)} mm)
+            {collisionReport.contacts.length > 1
+              ? ` +${collisionReport.contacts.length - 1} more`
+              : ''}
+          </span>
+          {collisionBehavior === 'stop' && (
+            <button
+              type="button"
+              className="btn-secondary btn-xxs"
+              onClick={() => setCollisionBehavior('warn')}
+            >
+              Allow (Warn)
+            </button>
+          )}
         </div>
       )}
       {statusMessage && (

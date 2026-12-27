@@ -10,10 +10,12 @@ import {
 } from '../transmission/TransmissionModel';
 import type {
   ComponentPlacement,
+  EndEffectorConfig,
   JointDef,
   JointId,
   JointWorldAxis,
   LocalTransform,
+  Quat,
   TransmissionDef,
   Vec3,
 } from '../types';
@@ -112,7 +114,7 @@ function buildPivotMatrix(originPos: Vec3, unitAxis: Vec3, angleRad: number): TH
   return tPos.multiply(rot).multiply(tNeg);
 }
 
-function computePostFkWorldMatrix(
+export function computePostFkWorldMatrix(
   id: string,
   placements: Record<string, ComponentPlacement>,
   effectiveLocalTransforms: Record<string, LocalTransform>,
@@ -136,6 +138,29 @@ function computePostFkWorldMatrix(
     world.multiply(composeLocalMatrix(chain[i].transform));
   }
   return world;
+}
+
+export function computeEndEffectorWorldPose(
+  placements: Record<string, ComponentPlacement>,
+  effectiveLocalTransforms: Record<string, LocalTransform>,
+  endEffector: EndEffectorConfig | null,
+): { position: Vec3; rotation: Quat } | null {
+  if (!endEffector || !placements[endEffector.componentId]) return null;
+  const worldMat = computePostFkWorldMatrix(
+    endEffector.componentId,
+    placements,
+    effectiveLocalTransforms,
+  );
+  const pos = new THREE.Vector3(
+    endEffector.localOffset[0],
+    endEffector.localOffset[1],
+    endEffector.localOffset[2],
+  ).applyMatrix4(worldMat);
+  const quat = new THREE.Quaternion().setFromRotationMatrix(worldMat).normalize();
+  return {
+    position: [pos.x, pos.y, pos.z],
+    rotation: [quat.x, quat.y, quat.z, quat.w],
+  };
 }
 
 export function computeForwardKinematics(

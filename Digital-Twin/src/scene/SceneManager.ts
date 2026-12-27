@@ -8,6 +8,7 @@ import type {
   LocalTransform,
   TransformMode,
   TransformSpace,
+  Vec3,
   ViewPreset,
 } from '../core/types';
 
@@ -16,6 +17,8 @@ const DEFAULT_PERSP_POS = new THREE.Vector3(0.6, -0.6, 0.45);
 const ORTHO_BASE_HALF_HEIGHT = 0.45;
 const HIGHLIGHT_COLOR = 0x1d63dc;
 const HIGHLIGHT_INTENSITY = 0.45;
+const COLLISION_COLOR = 0xef4444;
+const COLLISION_INTENSITY = 0.65;
 const CLICK_MOVE_THRESHOLD_PX = 5;
 
 function isHierarchyVisible(obj: THREE.Object3D): boolean {
@@ -40,6 +43,19 @@ export interface TransformCallbacks {
   onCommit?: (nodeId: string, transform: LocalTransform) => void;
 }
 
+export interface IkCallbacks {
+  onTargetDrag?: (worldPos: Vec3) => void;
+  onTargetCommit?: (worldPos: Vec3) => void;
+}
+
+export interface IkVisualsParams {
+  visible: boolean;
+  gizmoActive: boolean;
+  tcpWorld: Vec3 | null;
+  targetWorld: Vec3 | null;
+  reachable: boolean | null;
+}
+
 export class SceneManager {
   private readonly container: HTMLElement;
   private readonly renderer: THREE.WebGLRenderer;
@@ -55,6 +71,10 @@ export class SceneManager {
   private readonly axesHelper: THREE.AxesHelper;
   private readonly assemblyRoot: THREE.Group;
   private readonly jointAxesGroup: THREE.Group;
+  private readonly ikOverlayGroup: THREE.Group;
+  private readonly tcpMarker: THREE.Group;
+  private readonly ikTargetMarker: THREE.Group;
+  private readonly ikErrorLine: THREE.Line;
   private loadedSceneRoot: THREE.Object3D | null = null;
   private readonly resizeObserver: ResizeObserver;
   private readonly raycaster = new THREE.Raycaster();
@@ -63,9 +83,13 @@ export class SceneManager {
   private pointerDownOnGizmo = false;
   private isGizmoDragging = false;
   private attachedNodeId: string | null = null;
+  private selectedNodeId: string | null = null;
+  private collidingNodeIds = new Set<string>();
+  private gizmoTargetKind: 'component' | 'ik' | null = null;
   private nodeMap = new Map<string, THREE.Object3D>();
   private onSelectCallback: ((id: string | null) => void) | null = null;
   private transformCallbacks: TransformCallbacks = {};
+  private ikCallbacks: IkCallbacks = {};
   private originalEmissives = new Map<
     THREE.MeshStandardMaterial,
     { color: number; intensity: number }
@@ -124,16 +148,25 @@ export class SceneManager {
       const dragging = Boolean(event.value);
       this.isGizmoDragging = dragging;
       this.controls.enabled = !dragging;
-      if (!dragging && this.attachedNodeId && this.transformControls.object) {
-        this.transformCallbacks.onCommit?.(
-          this.attachedNodeId,
-          readLocalTransform(this.transformControls.object),
-        );
+      if (!dragging) {
+        if (this.gizmoTargetKind === 'ik') {
+          const p = this.ikTargetMarker.position;
+          this.ikCallbacks.onTargetCommit?.([p.x, p.y, p.z]);
+        } else if (this.attachedNodeId && this.transformControls.object) {
+          this.transformCallbacks.onCommit?.(
+            this.attachedNodeId,
+            readLocalTransform(this.transformControls.object),
+          );
+        }
       }
     });
 
     this.transformControls.addEventListener('objectChange', () => {
-      if (this.isGizmoDragging && this.attachedNodeId && this.transformControls.object) {
+      if (!this.isGizmoDragging) return;
+      if (this.gizmoTargetKind === 'ik') {
+        const p = this.ikTargetMarker.position;
+        this.ikCallbacks.onTargetDrag?.([p.x, p.y, p.z]);
+      } else if (this.attachedNodeId && this.transformControls.object) {
         this.transformCallbacks.onLive?.(
           this.attachedNodeId,
           readLocalTransform(this.transformControls.object),
@@ -173,6 +206,81 @@ export class SceneManager {
     this.jointAxesGroup.name = 'JointAxesGroup';
     this.scene.add(this.jointAxesGroup);
 
+    // Overlay group rendering IK TCP marker, draggable target marker, and error line
+    this.ikOverlayGroup = new THREE.Group();
+    this.ikOverlayGroup.name = 'IkOverlayGroup';
+    this.ikOverlayGroup.visible = false;
+
+    this.tcpMarker = new THREE.Group();
+    this.tcpMarker.name = 'IkTcpMarker';
+    const tcpMat = new THREE.MeshBasicMaterial({
+      color: 0x22d3ee,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const tcpSphere = new THREE.Mesh(new THREE.SphereGeometry(0.0055, 16, 12), tcpMat);
+    tcpSphere.renderOrder = 1000;
+    this.tcpMarker.add(tcpSphere);
+    const tcpCrossLen = 0.022;
+    const crossGeom = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(-tcpCrossLen, 0, 0),
+      new THREE.Vector3(tcpCrossLen, 0, 0),
+      new THREE.Vector3(0, -tcpCrossLen, 0),
+      new THREE.Vector3(0, tcpCrossLen, 0),
+      new THREE.Vector3(0, 0, -tcpCrossLen),
+      new THREE.Vector3(0, 0, tcpCrossLen),
+    ]);
+    const crossMat = new THREE.LineBasicMaterial({
+      color: 0x22d3ee,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.85,
+    });
+    const tcpCross = new THREE.LineSegments(crossGeom, crossMat);
+    tcpCross.renderOrder = 1000;
+    this.tcpMarker.add(tcpCross);
+    this.ikOverlayGroup.add(this.tcpMarker);
+
+    this.ikTargetMarker = new THREE.Group();
+    this.ikTargetMarker.name = 'IkTargetMarker';
+    const targetMat = new THREE.MeshBasicMaterial({
+      color: 0xe879f9,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.92,
+    });
+    const targetSphere = new THREE.Mesh(new THREE.SphereGeometry(0.0075, 18, 14), targetMat);
+    targetSphere.renderOrder = 1001;
+    this.ikTargetMarker.add(targetSphere);
+    const haloMat = new THREE.MeshBasicMaterial({
+      color: 0xf5d0fe,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.8,
+    });
+    const halo = new THREE.Mesh(new THREE.TorusGeometry(0.015, 0.0016, 10, 28), haloMat);
+    halo.renderOrder = 1001;
+    this.ikTargetMarker.add(halo);
+    this.ikOverlayGroup.add(this.ikTargetMarker);
+
+    const errGeom = new THREE.BufferGeometry().setFromPoints([
+      new THREE.Vector3(),
+      new THREE.Vector3(),
+    ]);
+    const errMat = new THREE.LineBasicMaterial({
+      color: 0x56d364,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.9,
+    });
+    this.ikErrorLine = new THREE.Line(errGeom, errMat);
+    this.ikErrorLine.renderOrder = 999;
+    this.ikErrorLine.visible = false;
+    this.ikOverlayGroup.add(this.ikErrorLine);
+
+    this.scene.add(this.ikOverlayGroup);
+
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
 
@@ -190,21 +298,88 @@ export class SceneManager {
     this.transformCallbacks = callbacks;
   }
 
+  setIkCallbacks(callbacks: IkCallbacks): void {
+    this.ikCallbacks = callbacks;
+  }
+
+  setIkVisuals(params: IkVisualsParams): void {
+    const { visible, gizmoActive, tcpWorld, targetWorld, reachable } = params;
+    this.ikOverlayGroup.visible = visible;
+
+    if (visible && tcpWorld) {
+      this.tcpMarker.visible = true;
+      this.tcpMarker.position.set(tcpWorld[0], tcpWorld[1], tcpWorld[2]);
+    } else {
+      this.tcpMarker.visible = false;
+    }
+
+    if (visible && targetWorld) {
+      this.ikTargetMarker.visible = true;
+      if (!(this.isGizmoDragging && this.gizmoTargetKind === 'ik')) {
+        this.ikTargetMarker.position.set(targetWorld[0], targetWorld[1], targetWorld[2]);
+      }
+    } else {
+      this.ikTargetMarker.visible = false;
+    }
+
+    if (visible && tcpWorld && targetWorld) {
+      const dist = Math.hypot(
+        targetWorld[0] - tcpWorld[0],
+        targetWorld[1] - tcpWorld[1],
+        targetWorld[2] - tcpWorld[2],
+      );
+      if (dist > 0.001) {
+        this.ikErrorLine.visible = true;
+        const posAttr = this.ikErrorLine.geometry.getAttribute(
+          'position',
+        ) as THREE.BufferAttribute;
+        posAttr.setXYZ(0, tcpWorld[0], tcpWorld[1], tcpWorld[2]);
+        posAttr.setXYZ(1, targetWorld[0], targetWorld[1], targetWorld[2]);
+        posAttr.needsUpdate = true;
+        this.ikErrorLine.geometry.computeBoundingSphere();
+        const mat = this.ikErrorLine.material as THREE.LineBasicMaterial;
+        mat.color.setHex(reachable === false ? 0xf59e0b : 0x56d364);
+      } else {
+        this.ikErrorLine.visible = false;
+      }
+    } else {
+      this.ikErrorLine.visible = false;
+    }
+
+    if (gizmoActive && targetWorld) {
+      this.transformControls.setMode('translate');
+      this.transformControls.setSpace('world');
+      if (this.transformControls.object !== this.ikTargetMarker) {
+        this.transformControls.attach(this.ikTargetMarker);
+      }
+      this.gizmoTargetKind = 'ik';
+      this.attachedNodeId = null;
+    } else if (!gizmoActive && this.gizmoTargetKind === 'ik') {
+      this.transformControls.detach();
+      this.gizmoTargetKind = null;
+    }
+  }
+
   setTransformGizmo(
     mode: TransformMode,
     space: TransformSpace,
     selectedId: string | null,
     canEdit: boolean,
   ): void {
+    if (this.gizmoTargetKind === 'ik') {
+      return;
+    }
     if (mode === 'select' || !selectedId || !canEdit) {
       this.transformControls.detach();
       this.attachedNodeId = null;
+      this.gizmoTargetKind = null;
       return;
     }
     const target = this.nodeMap.get(selectedId);
     if (!target || !isHierarchyVisible(target)) {
       this.transformControls.detach();
       this.attachedNodeId = null;
+      this.gizmoTargetKind = null;
       return;
     }
     this.transformControls.setMode(mode);
@@ -213,11 +388,17 @@ export class SceneManager {
       this.transformControls.attach(target);
     }
     this.attachedNodeId = selectedId;
+    this.gizmoTargetKind = 'component';
   }
 
   mountAssembly(sceneRoot: THREE.Object3D, nodeMap: Map<string, THREE.Object3D>): void {
-    this.transformControls.detach();
+    if (this.gizmoTargetKind !== 'ik') {
+      this.transformControls.detach();
+      this.gizmoTargetKind = null;
+    }
     this.attachedNodeId = null;
+    this.selectedNodeId = null;
+    this.collidingNodeIds.clear();
     this.clearHighlights();
     this.clearAssembly();
 
@@ -464,12 +645,9 @@ export class SceneManager {
     this.originalEmissives.clear();
   }
 
-  setSelected(nodeId: string | null): void {
-    this.clearHighlights();
-    if (!nodeId) return;
+  private applyNodeHighlight(nodeId: string, colorHex: number, intensity: number): void {
     const target = this.nodeMap.get(nodeId);
     if (!target) return;
-
     target.traverse((obj) => {
       if (!(obj instanceof THREE.Mesh)) return;
       const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
@@ -481,11 +659,31 @@ export class SceneManager {
               intensity: mat.emissiveIntensity,
             });
           }
-          mat.emissive.setHex(HIGHLIGHT_COLOR);
-          mat.emissiveIntensity = HIGHLIGHT_INTENSITY;
+          mat.emissive.setHex(colorHex);
+          mat.emissiveIntensity = intensity;
         }
       }
     });
+  }
+
+  private refreshHighlights(): void {
+    this.clearHighlights();
+    if (this.selectedNodeId) {
+      this.applyNodeHighlight(this.selectedNodeId, HIGHLIGHT_COLOR, HIGHLIGHT_INTENSITY);
+    }
+    for (const id of this.collidingNodeIds) {
+      this.applyNodeHighlight(id, COLLISION_COLOR, COLLISION_INTENSITY);
+    }
+  }
+
+  setSelected(nodeId: string | null): void {
+    this.selectedNodeId = nodeId;
+    this.refreshHighlights();
+  }
+
+  setCollidingNodes(nodeIds: string[]): void {
+    this.collidingNodeIds = new Set(nodeIds);
+    this.refreshHighlights();
   }
 
   private handlePointerDown = (event: PointerEvent): void => {
@@ -684,6 +882,13 @@ export class SceneManager {
     this.scene.remove(this.transformHelper);
     this.transformControls.dispose();
     this.clearJointAxes();
+    this.ikOverlayGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
+        obj.geometry?.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) m?.dispose();
+      }
+    });
     this.clearHighlights();
     this.clearAssembly();
     this.controls.dispose();

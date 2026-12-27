@@ -145,3 +145,85 @@ export type TransformMode = 'select' | 'translate' | 'rotate';
 export type TransformSpace = 'local' | 'world';
 export type CameraMode = 'perspective' | 'orthographic';
 export type ViewPreset = 'iso' | 'top' | 'front' | 'right' | 'fit';
+
+// Inverse Kinematics (pure solver types — AppConfiguration schemaVersion 1 unchanged)
+export interface EndEffectorConfig {
+  componentId: string;
+  localOffset: Vec3; // metres, in the end-effector component's local frame
+}
+
+export type IkStatus =
+  | 'reached'
+  | 'unreachable'
+  | 'limit_clamped'
+  | 'no_driving_joints'
+  | 'invalid_end_effector';
+
+export type IkSolverMode = 'analytical_2dof' | 'numerical_dls';
+export type IkBranchPreference = 'auto' | 0 | 1;
+
+export interface Analytical2DofGeometry {
+  joint1Id: JointId;
+  joint2Id: JointId;
+  effectiveRadiusM: number;
+  lateralOffsetM: number;
+  zMinWorldM: number;
+  zMaxWorldM: number;
+}
+
+export interface AnalyticalIkBranch {
+  branchIndex: number;
+  label: string;
+  outputAnglesRad: Partial<Record<JointId, number>>;
+  motorAnglesRad: Partial<Record<JointId, number>>;
+  achievedPositionWorld: Vec3;
+  positionErrorM: number;
+  withinLimits: boolean;
+  clampedJointIds: JointId[];
+  angularDistanceRad: number;
+}
+
+export interface IkSolveResult {
+  status: IkStatus;
+  reachable: boolean;
+  activeJointIds: JointId[];
+  solvedOutputAnglesRad: Partial<Record<JointId, number>>;
+  solvedMotorAnglesRad: Partial<Record<JointId, number>>;
+  achievedPositionWorld: Vec3;
+  targetPositionWorld: Vec3;
+  positionErrorM: number;
+  iterations: number;
+  clampedJointIds: JointId[];
+  message: string;
+  solverUsed?: IkSolverMode;
+  branches?: AnalyticalIkBranch[];
+  selectedBranchIndex?: number;
+  geometrySummary?: Analytical2DofGeometry;
+}
+
+export type MotionPanelTab = 'fk' | 'ik';
+
+// Collision Detection (pure OBB + Allowed Collision Matrix types)
+export interface PartLocalBounds {
+  center: Vec3; // Local-frame bounding box center (metres)
+  halfExtents: Vec3; // Local-frame half extents [hx, hy, hz] (metres)
+}
+
+export type CollisionBehavior = 'stop' | 'warn';
+
+export interface CollisionContact {
+  id: string;
+  kind: 'part_pair' | 'ground';
+  componentAId: string;
+  componentAName: string;
+  componentBId: string | null;
+  componentBName: string;
+  penetrationM: number;
+}
+
+export interface CollisionReport {
+  hasCollision: boolean;
+  contacts: CollisionContact[];
+  collidingComponentIds: string[];
+  checkedPairCount: number;
+}

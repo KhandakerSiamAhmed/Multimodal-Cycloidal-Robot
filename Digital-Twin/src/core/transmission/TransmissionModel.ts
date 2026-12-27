@@ -57,3 +57,13 @@ export function wrapAngleDeg(deg: number): number {
   const mod = ((deg + 180) % 360 + 360) % 360;
   return mod - 180;
 }
+
+/** Converts angular velocity from rad/s to RPM. */
+export function radPerSecToRpm(radPerSec: number): number {
+  return (radPerSec * 30) / Math.PI;
+}
+
+/** Converts angular velocity from RPM to rad/s. */
+export function rpmToRadPerSec(rpm: number): number {
+  return (rpm * Math.PI) / 30;
+}

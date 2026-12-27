@@ -1,6 +1,11 @@
 import { computeJointOutput, JOINT_ORDER } from '../core/kinematics/KinematicsEngine';
-import { wrapAngleDeg } from '../core/transmission/TransmissionModel';
+import {
+  radPerSecToRpm,
+  rpmToRadPerSec,
+  wrapAngleDeg,
+} from '../core/transmission/TransmissionModel';
 import { useAppStore } from '../state/useAppStore';
+import { IkControlView } from './IkControlView';
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -11,8 +16,18 @@ export function MotionPanel() {
   const runningJoints = useAppStore((s) => s.runningJoints);
   const jointWarnings = useAppStore((s) => s.jointWarnings);
   const showJointAxes = useAppStore((s) => s.showJointAxes);
+  const motionTab = useAppStore((s) => s.motionTab);
+  const ikEnabled = useAppStore((s) => s.ikEnabled);
+  const cadStatus = useAppStore((s) => s.cadStatus);
+  const collisionEnabled = useAppStore((s) => s.collisionEnabled);
+  const collisionBehavior = useAppStore((s) => s.collisionBehavior);
+  const collisionCheckGround = useAppStore((s) => s.collisionCheckGround);
 
   const toggleJointAxes = useAppStore((s) => s.toggleJointAxes);
+  const setCollisionBehavior = useAppStore((s) => s.setCollisionBehavior);
+  const setCollisionCheckGround = useAppStore((s) => s.setCollisionCheckGround);
+  const setMotionTab = useAppStore((s) => s.setMotionTab);
+  const setIkEnabled = useAppStore((s) => s.setIkEnabled);
   const setEditingJointId = useAppStore((s) => s.setEditingJointId);
   const setJointOutputAngleRad = useAppStore((s) => s.setJointOutputAngleRad);
   const setJointMotorVelocityRad = useAppStore((s) => s.setJointMotorVelocityRad);
@@ -27,8 +42,62 @@ export function MotionPanel() {
   return (
     <section className="motion-panel" aria-label="Motion Control Panel">
       <div className="motion-header">
-        <span className="motion-header-title">Motion Control — 4-DOF Joint Slots</span>
+        <div className="motion-header-left">
+          <span className="motion-header-title">Motion Control</span>
+          <div className="motion-tabs" role="tablist" aria-label="Motion control mode">
+            <button
+              type="button"
+              role="tab"
+              aria-selected={motionTab === 'fk'}
+              className={motionTab === 'fk' ? 'active' : ''}
+              onClick={() => setMotionTab('fk')}
+            >
+              Joints (FK)
+            </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={motionTab === 'ik'}
+              className={motionTab === 'ik' ? 'active' : ''}
+              onClick={() => setMotionTab('ik')}
+            >
+              Inverse Kinematics (IK)
+            </button>
+          </div>
+        </div>
         <div className="motion-header-actions">
+          {motionTab === 'ik' && (
+            <button
+              type="button"
+              className={`btn-secondary btn-xs${ikEnabled ? ' btn-accent-active' : ''}`}
+              disabled={cadStatus !== 'loaded'}
+              onClick={() => setIkEnabled(!ikEnabled)}
+            >
+              {ikEnabled ? 'IK Gizmo: ON' : 'IK Gizmo: OFF'}
+            </button>
+          )}
+          {collisionEnabled && (
+            <>
+              <button
+                type="button"
+                className={`btn-secondary btn-xs${collisionBehavior === 'stop' ? ' btn-accent-active' : ' btn-warn-active'}`}
+                onClick={() =>
+                  setCollisionBehavior(collisionBehavior === 'stop' ? 'warn' : 'stop')
+                }
+                title="Stop blocks penetrating motion; Warn allows motion and highlights colliding parts"
+              >
+                {collisionBehavior === 'stop' ? 'Col: Stop' : 'Col: Warn'}
+              </button>
+              <button
+                type="button"
+                className={`btn-secondary btn-xs${collisionCheckGround ? ' btn-accent-active' : ''}`}
+                onClick={() => setCollisionCheckGround(!collisionCheckGround)}
+                title="Check moving links against ground plane (Z = 0)"
+              >
+                Ground
+              </button>
+            </>
+          )}
           <button
             type="button"
             className={`btn-secondary btn-xs${showJointAxes ? ' btn-accent-active' : ''}`}
@@ -58,7 +127,10 @@ export function MotionPanel() {
         </div>
       </div>
 
-      <div className="joint-grid">
+      {motionTab === 'ik' ? (
+        <IkControlView />
+      ) : (
+        <div className="joint-grid">
         {JOINT_ORDER.map((id) => {
           const joint = joints[id];
           const tx = joint.transmissionId ? transmissions[joint.transmissionId] : undefined;
@@ -68,7 +140,7 @@ export function MotionPanel() {
 
           const motorDeg = joint.motorAngleRad * RAD_TO_DEG;
           const motorWrappedDeg = wrapAngleDeg(motorDeg);
-          const motorVelDeg = joint.motorVelocityRadPerSec * RAD_TO_DEG;
+          const motorVelRpm = radPerSecToRpm(joint.motorVelocityRadPerSec);
           const outDeg = computed.outputAngleRad * RAD_TO_DEG;
           const outVelDeg = computed.outputVelocityRadPerSec * RAD_TO_DEG;
 
@@ -164,19 +236,20 @@ export function MotionPanel() {
                   </div>
 
                   <div className="joint-vel-row">
-                    <label className="joint-vel-label" title="Motor angular velocity (deg/s)">
+                    <label className="joint-vel-label" title="Motor angular velocity (RPM)">
                       <span className="meta-label">ω</span>
                       <input
                         type="number"
                         className="joint-num-input"
-                        step={15}
-                        value={Number(motorVelDeg.toFixed(0))}
+                        step={1}
+                        aria-label={`${joint.id} motor speed RPM`}
+                        value={Number(motorVelRpm.toFixed(1))}
                         onChange={(e) => {
                           const v = Number(e.target.value);
-                          if (Number.isFinite(v)) setJointMotorVelocityRad(id, v * DEG_TO_RAD);
+                          if (Number.isFinite(v)) setJointMotorVelocityRad(id, rpmToRadPerSec(v));
                         }}
                       />
-                      <span className="meta-label">°/s</span>
+                      <span className="meta-label">RPM</span>
                     </label>
                     <button
                       type="button"
@@ -218,6 +291,7 @@ export function MotionPanel() {
           );
         })}
       </div>
+      )}
     </section>
   );
 }
