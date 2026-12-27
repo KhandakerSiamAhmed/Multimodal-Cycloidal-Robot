@@ -1,4 +1,4 @@
-# === PlatformIO (Firmware) ===
+﻿# === PlatformIO (Firmware) ===
 .pio/
 .pioenvs/
 .piolibdeps/
@@ -60,3 +60,8 @@ temp/
 ~$*.slddrw
 *.sldprt.lock
 *.sldasm.lock
+
+# === Node.js / Digital Twin v2 ===
+node_modules/
+Digital-Twin/dist/
+Digital-Twin/.vite/

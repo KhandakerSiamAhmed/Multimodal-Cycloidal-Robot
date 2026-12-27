@@ -8,63 +8,30 @@
 
 ```yaml
 PROJECT: Multimodal Cycloidal-Actuated Manipulator
-LAST_UPDATED: 2026-06-06
-CURRENT_PHASE: Semester 1 — Hardware Design & Basic Actuation
-OVERALL_PROGRESS: 5%
+LAST_UPDATED: 2026-12-28
+CURRENT_PHASE: Semester 1 — Base/Shoulder CAD & Digital Twin v2 Complete; J3/J4 CAD Pending
 ```
 
 ## What's Done
 
-- Repository initialized and cleaned up
-- Hardware specs defined (11:1 cycloidal + 2:1 GT2 belt for shoulder/elbow)
-- BOM created
-- Timeline set (Semester 1: physical bot + remote control, Semester 2: vision + voice)
+- Hardware specs & BOM defined
+- Joint 1 firmware prototype (`Firmware/Joint1_ESP32C6_AS5600/`: ESP32-C6 + AS5600 + TMC2209, USB Serial + Wi-Fi HTTP)
+- **Base (J1, 11:1 cycloidal) & Shoulder (J2, 22:1 GT2 20T→40T × 11:1 cycloidal) CAD completed** in SolidWorks 2025 (33 part instances, 2020 extrusion output)
+- **Digital Twin v2** (`Digital-Twin/`): Vite + React + TypeScript + Three.js 4-DOF viewer, interactive assembly editor, black-box transmission & pivot FK simulator, multi-revision STEP → GLB pipeline (indexed runtime GLB + manifest + catalog)
+- **ESP32-C6 live hardware integration** using the existing USB Web Serial (`115200`) and Wi-Fi HTTP (`/status`, `/angle`, `/api/zero`) protocol with AS5600 diagnostics and Continuous/PID command UI
+- Documentation added under `Documentation/Digital-Twin/` including `J3_J4_Integration_Guide.md`
 
 ## What's Next
 
-- Finalize base joint torque calculation and gear ratio
-- Begin cycloidal gearbox CAD design
-- Design GT2 pulley system (20T/40T, 6mm belt)
-- Order electronic components from BOM
+- Visually verify J1 & J2 rotation directions/axes with physical hardware connected
+- Design J3 & J4 in SolidWorks and export `rev_B` (see `Documentation/Digital-Twin/J3_J4_Integration_Guide.md`)
+- Develop ESP32-C6 firmware nodes for additional joints + ESP32-S3 master (ESP-NOW + IK)
+- Semester 2: teleoperation, OpenCV vision, Cloud NLP voice
 
 ## Open Decisions
 
 | Decision | Status | Impact |
 |----------|--------|--------|
-| Base joint gear ratio | PENDING — torque calculation needed | Blocks base joint CAD |
-| Arm link lengths (DH parameters) | PENDING — awaiting CAD | Blocks IK solver |
-
-## Session Log
-
-```yaml
-SESSION_001:
-  DATE: 2026-05-26
-  WHAT: Initial project planning and repo setup
-  DECISIONS:
-    - ADRC over PID for joint control
-    - ESP-NOW star topology
-    - Wi-Fi TCP/IP for PC↔Master comm
-    - Google AI Pro (Cloud API) for Voice NLP
-    - Bambulab A1 mini as target printer
-
-SESSION_002:
-  DATE: 2026-06-06
-  WHAT: Major repo cleanup and spec update
-  DECISIONS:
-    - Drivetrain is 11:1 cycloidal + 2:1 GT2 belt (22:1 total) for shoulder & elbow
-    - Base ratio TBD (torque calc pending)
-    - GT2 pulleys will be 3D printed (20T driver / 40T driven, 6mm belt)
-    - Removed all premature code/template files
-    - Simplified repo to essential docs only
-    - Timeline restructured to semesters (not months)
-  DELETED_FILES:
-    - EXECUTION_PLAN.md
-    - SYSTEM SPECIFICATION & EXECUTION MANIFEST.md
-    - CONTRIBUTING.md
-    - TODO.md
-    - Documentation/PRODUCT_DOCUMENTATION.tex
-    - Documentation/PRODUCT_DOCUMENTATION.md
-    - Documentation/Assembly_Instructions.md
-    - Documentation/Calibration_Procedure.md
-    - Documentation/ADRC_Tuning_Guide.md
-```
+| Base joint gear ratio | **RESOLVED — 11:1** | Configured in Digital Twin (`TX_BASE`) |
+| Shoulder joint gear ratio | **RESOLVED — 22:1** (2:1 GT2 × 11:1 cycloidal) | Configured in Digital Twin (`TX_SHOULDER`) |
+| J3 & J4 ratios / axes / limits | PENDING — awaiting CAD | Unconfigured slots ready in Digital Twin |
