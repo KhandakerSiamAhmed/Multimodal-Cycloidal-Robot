@@ -5,27 +5,17 @@
 <h1 align="center">Multimodal Cycloidal-Actuated Manipulator</h1>
 
 <p align="center">
-  <strong>3-DOF Collaborative Robotic Arm — Decentralized Wireless Control — Cycloidal Gearboxes — Multi-Modal Input</strong>
+  <strong>4-DOF Collaborative Robotic Arm — Decentralized Wireless Control — Cycloidal Gearboxes — Live 3D Digital Twin</strong>
 </p>
 
 ---
 
 ## What Is This?
 
-A **3-DOF prototype collaborative robotic arm (cobot)** built for light-assembly and laboratory automation tasks. The arm is fully 3D-printed (structural parts and gearboxes), runs on low-cost off-the-shelf electronics, and uses a **decentralized wireless control architecture** — each joint thinks for itself.
+A prototype **collaborative robotic arm (cobot)** evolving toward **4-DOF**, combining 3D-printed cycloidal gearboxes, low-cost off-the-shelf electronics, a **decentralized wireless control architecture** (ESP32-S3 master + per-joint ESP32-C6 nodes over ESP-NOW), and a browser-based **3D Digital Twin** built on the real SolidWorks 2025 CAD assemblies.
 
-Instead of one central computer controlling everything, each joint has its own microcontroller running a local feedback control loop. They all talk wirelessly to a master controller that handles the high-level math (inverse kinematics, trajectory planning, and input routing).
-
----
-
-## Why It's Built This Way
-
-| Problem | Solution |
-|---------|----------|
-| Backlash in standard gears → positional error | 3D-printed **cycloidal gearboxes** (near-zero backlash) |
-| Centralized compute bottleneck | **Distributed ESP32-C6 nodes** — one per joint, each with its own ADRC loop |
-| Wiring harness clutter & cable fatigue | **ESP-NOW wireless** — no data cables between joints |
-| Commercial cobots cost tens of thousands | Entire BOM costs ~$130 USD |
+- **Base (J1) & Shoulder (J2):** CAD completed in SolidWorks 2025 and animated in the upgraded Digital Twin (`Digital-Twin/`).
+- **Joints 3 & 4:** Slots and multi-revision STEP → GLB pipeline are ready; integration steps are documented in [`Documentation/Digital-Twin/J3_J4_Integration_Guide.md`](Documentation/Digital-Twin/J3_J4_Integration_Guide.md).
 
 ---
 
@@ -34,67 +24,37 @@ Instead of one central computer controlling everything, each joint has its own m
 ```
 [ Input Modalities ]              [ Master Node ]                       [ Joint Nodes ]
 --------------------              ---------------                       ---------------
-(1) Teleoperation
-    Replica Arm -------->
-    + AS5600 Encoders
-                                  +-----------------------+   ESP-NOW    +-------------------------------+
-(2) Computer Vision               | ESP32-S3 Master Node  |  (Star Topo) | Node 1: Base Joint            |
-    Camera -> OpenCV   ---------> | - Inverse Kinematics  | -----------> | - ESP32-C6 | ADRC | AS5600    |
-                                  | - S-Curve Trajectory  |   (< 1 ms)   | - NEMA 17 + TMC2209           |
-(3) Voice Commands                | - State Machine       |              +-------------------------------+
-    Cloud NLP          ---------> +-----------+-----------+
-                                              |               ESP-NOW    +-------------------------------+
-                                              +------------------------> | Node 2: Shoulder Joint        |
-                                              |               (< 1 ms)   | - ESP32-C6 | ADRC | AS5600    |
-                                              |                          | - NEMA 23 + TB6600            |
-                                              |                          +-------------------------------+
-                                              |               ESP-NOW    +-------------------------------+
-                                              +------------------------> | Node 3: Elbow Joint           |
-                                                              (< 1 ms)   | - ESP32-C6 | ADRC | AS5600    |
-                                                                         | - NEMA 17 + TMC2209           |
+(1) Teleoperation                 +-----------------------+   ESP-NOW    +-------------------------------+
+    Replica Arm + AS5600 -------> | ESP32-S3 Master Node  |  (Star Topo) | Node 1: Base Joint (11:1)     |
+                                  | - Inverse Kinematics  | -----------> | - ESP32-C6 | AS5600 | TMC2209 |
+(2) Computer Vision               | - S-Curve Trajectory  |   (< 1 ms)   +-------------------------------+
+    Camera -> OpenCV   ---------> | - State Machine       |   ESP-NOW    +-------------------------------+
+                                  +-----------+-----------+ -----------> | Node 2: Shoulder Joint (22:1) |
+(3) Voice Commands                            |               (< 1 ms)   | - ESP32-C6 | AS5600 | TB6600  |
+    Cloud NLP          --------->             |               ESP-NOW    +-------------------------------+
+                                              +------------------------> | Nodes 3–4 (Upcoming)          |
                                                                          +-------------------------------+
+                                              |
+                                 USB Serial / Wi-Fi HTTP
+                                              v
+                       [ 4-DOF Digital Twin (React + TS + Three.js) ]
+                       - Live AS5600 telemetry & magnet/AGC health
+                       - Real SolidWorks CAD viewer + assembly editor
+                       - Offline simulator (Base 11:1, Shoulder 22:1)
 ```
 
 ---
 
-## Hardware
+## Hardware & Drivetrain (Updated from CAD)
 
-### Drivetrain — Each Joint (Identical)
+| Joint | Actuator | Driver | Reduction | Status |
+|-------|----------|--------|-----------|--------|
+| **J1 Base (Yaw)** | NEMA 17 | TMC2209 | **11:1** cycloidal | CAD done · firmware prototype done |
+| **J2 Shoulder (Pitch)** | NEMA 23 | TB6600 | **22:1** (GT2 20T→40T 2:1 × 11:1 cycloidal) | CAD done |
+| **J3–J4** | TBD | TBD | TBD (unconfigured) | Planned |
+| **End Effector** | MG996R Servo | — | Fin-Ray compliant gripper | Planned |
 
-| Stage | Type | Ratio | Notes |
-|-------|------|-------|-------|
-| 1 | GT2 timing belt | 2:1 | 20T driver → 40T driven, 6 mm belt width |
-| 2 | 3D-printed cycloidal gearbox | 11:1 | FDM-optimized, near-zero backlash |
-| **Total** | | **22:1** | |
-
-### Joints
-
-| Joint | Motor | Driver | Role |
-|-------|-------|--------|------|
-| Base (Yaw) | NEMA 17 | TMC2209 | Rotates the entire arm horizontally |
-| Shoulder (Pitch) | NEMA 23 | TB6600 | Lifts — highest cantilevered load |
-| Elbow (Pitch) | NEMA 17 | TMC2209 | Extends / retracts the forearm |
-| End Effector | MG996R Servo | — | Fin-Ray compliant gripper |
-
-### Electronics
-
-| Component | Part | Qty | Role |
-|-----------|------|-----|------|
-| Master Node | ESP32-S3 | 1 | IK solver, trajectory planner, state machine |
-| Joint Nodes | ESP32-C6 Super Mini | 3 | Local ADRC control loop per joint |
-| Encoders | AS5600 (I2C, 12-bit) | 3+ | Absolute position feedback per joint |
-| Silent Drivers | TMC2209 | 2 | NEMA 17 joints (micro-stepping) |
-| High-current Driver | TB6600 | 1 | NEMA 23 shoulder joint |
-| Power | 24 V DC + buck converters | — | Main bus + localized 3.3 V regulation |
-| Structure | 2020 aluminum extrusion | — | Arm links |
-| Printer | Bambulab A1 Mini | — | 180×180×180 mm, PETG/Nylon gears |
-
-### Communication & Control
-
-- **Joint ↔ Master:** ESP-NOW (star topology, < 1 ms latency, no Wi-Fi router needed)
-- **PC ↔ Master:** Wi-Fi TCP/IP (JSON)
-- **Joint Control:** ADRC (Active Disturbance Rejection Control) — handles friction, load variation, and vibration without needing an accurate dynamic model
-- **Trajectory:** S-curve velocity profiling on the Master to prevent jerk
+> Electronics: ESP32-S3 master, ESP32-C6 Super Mini joint nodes, AS5600 12-bit I2C magnetic encoders, 24 V DC bus + buck converters, 2020 aluminum extrusion links.
 
 ---
 
@@ -102,90 +62,44 @@ Instead of one central computer controlling everything, each joint has its own m
 
 ```
 Multimodal-Cycloidal-Robot/
-│
-├── README.md                          ← You are here
+├── README.md
 ├── LICENSE
 ├── Logo.jpg
-├── .gitignore
-├── .gitattributes
-│
 ├── Documentation/
-│   ├── Project_Overview.md            ← Full system documentation
-│   ├── BOM.csv                        ← Bill of materials with costs
-│   ├── PROGRESS_STATE.md              ← Session log & project status tracker
-│   └── Hardware/
-│       ├── README.md                  ← Component index & wiring overview
-│       ├── as5600_encoder.md          ← AS5600 magnetic encoder datasheet notes
-│       ├── esp32c6_super_mini.md      ← ESP32-C6 Super Mini pinout & specs
-│       └── tmc2209_stepper_driver.md  ← TMC2209 driver setup & configuration
-│
+│   ├── Project_Overview.md
+│   ├── BOM.csv
+│   ├── PROGRESS_STATE.md
+│   ├── Hardware/                      ← AS5600, ESP32-C6, TMC2209 notes
+│   └── Digital-Twin/                  ← Architecture, Coordinate System, CAD Import & J3/J4 guides
 ├── Firmware/
-│   └── Joint1_ESP32C6_AS5600/
-│       ├── README.md                  ← Wiring guide, flash instructions, API docs
-│       ├── Joint1_ESP32C6_AS5600.ino  ← Main sketch (HTTP server, OTA, telemetry)
-│       ├── AS5600_Driver.h            ← Low-level I2C encoder driver
-│       ├── adrc.h                     ← ADRC controller implementation
-│       ├── pid.h                      ← PID controller (reference / fallback)
-│       ├── pinout.h                   ← GPIO pin definitions
-│       ├── web_dashboard.h            ← Self-contained web dashboard (served from flash)
-│       └── platformio.ini             ← PlatformIO build config for ESP32-C6
-│
-├── Digital-Twin/
-│   ├── README.md                      ← How to run the viewer and Python client
-│   ├── digital_twin.html              ← Browser-based 3D joint viewer (Three.js)
-│   ├── nema17.glb                     ← NEMA 17 3D model asset
-│   └── fetch_joint_angle.py           ← Python telemetry polling client
-│
-└── CAD/
-    ├── Body.SLDPRT                    ← Motor mount / body (SolidWorks)
-    ├── shaft.SLDPRT                   ← Shaft part (SolidWorks)
-    ├── nema17.SLDASM                  ← NEMA 17 assembly (SolidWorks)
-    └── nema17.STEP                    ← NEMA 17 neutral STEP export
+│   └── Joint1_ESP32C6_AS5600/         ← Working ESP32-C6 + AS5600 + TMC2209 firmware
+├── Digital-Twin/                      ← Upgraded Vite + React + TS + Three.js 4-DOF Digital Twin
+│   ├── public/models/                 ← Optimized indexed runtime GLB + manifest + catalog
+│   ├── scripts/convert-step.mjs       ← Local multi-revision STEP AP214 → GLB converter
+│   ├── src/                           ← Core FK/transmission/config, scene, UI, ESP32-C6 bridge
+│   └── fetch_joint_angle.py           ← Python HTTP polling client
+└── CAD/                               ← Legacy reference CAD (full SW/STEP archives kept local)
 ```
-
----
-
-## Current Status
-
-> **Phase: Semester 1 — Hardware Design & Basic Actuation**
-
-| Milestone | Status |
-|-----------|--------|
-| Hardware spec finalized (drivetrain, electronics) | ✅ Done |
-| Bill of Materials created | ✅ Done |
-| Joint 1 firmware (ESP32-C6 + AS5600) | ✅ Done |
-| Joint 1 Digital Twin viewer | ✅ Done |
-| Cycloidal gearbox CAD design | 🔲 Next |
-| GT2 pulley CAD (20T/40T, 6 mm belt) | 🔲 Next |
-| Physical build & assembly | 🔲 Next |
-| Joints 2 & 3 firmware nodes | 🔲 Next |
-| Master ESP32-S3 IK solver | 🔲 Next |
-| Full teleoperation pipeline | 🔲 Semester 2 |
-| Computer vision integration | 🔲 Semester 2 |
-| Voice command integration | 🔲 Semester 2 |
 
 ---
 
 ## Quick Start
 
-### Flash the Joint 1 Firmware
+### Digital Twin (Browser Viewer, Simulator & Live ESP32-C6 Telemetry)
 
-See [`Firmware/Joint1_ESP32C6_AS5600/README.md`](Firmware/Joint1_ESP32C6_AS5600/README.md) for full wiring diagrams, pin maps, and step-by-step flash instructions for both Arduino IDE and PlatformIO.
+See [`Digital-Twin/README.md`](Digital-Twin/README.md).
 
-### Run the Digital Twin Viewer
+```bash
+cd Digital-Twin
+npm install
+npm run dev
+```
 
-See [`Digital-Twin/README.md`](Digital-Twin/README.md) for instructions on opening the 3D viewer in your browser and running the Python telemetry client.
+Open `http://localhost:5173`, use **Motion Control** for offline simulation (**J1 11:1**, **J2 22:1**), or click **Hardware** to connect your ESP32-C6 via **USB Serial (115200 baud)** or **Wi-Fi HTTP (`joint1.local`)**.
 
----
+### Joint 1 Firmware
 
-## Documentation
-
-| Document | Description |
-|----------|-------------|
-| [`Documentation/Project_Overview.md`](Documentation/Project_Overview.md) | Full system architecture, problem statement, subsystem specs |
-| [`Documentation/BOM.csv`](Documentation/BOM.csv) | Complete bill of materials with supplier info and costs |
-| [`Documentation/Hardware/`](Documentation/Hardware/) | Component datasheets: AS5600, ESP32-C6, TMC2209 |
-| [`Documentation/PROGRESS_STATE.md`](Documentation/PROGRESS_STATE.md) | Session-by-session project log |
+See [`Firmware/Joint1_ESP32C6_AS5600/README.md`](Firmware/Joint1_ESP32C6_AS5600/README.md).
 
 ---
 

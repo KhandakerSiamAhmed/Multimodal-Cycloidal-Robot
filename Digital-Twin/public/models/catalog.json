@@ -1,0 +1,20 @@
+{
+  "defaultAsset": {
+    "assetId": "current_assembly",
+    "revision": "rev_A"
+  },
+  "assets": [
+    {
+      "assetId": "current_assembly",
+      "name": "DigitalTwinCurrent Assembly",
+      "revisions": [
+        {
+          "revision": "rev_A",
+          "path": "/models/current_assembly/rev_A",
+          "partInstanceCount": 33,
+          "convertedAt": "2026-12-27T21:48:47.047Z"
+        }
+      ]
+    }
+  ]
+}
