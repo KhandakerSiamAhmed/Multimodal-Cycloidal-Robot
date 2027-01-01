@@ -46,6 +46,12 @@ export function Viewport3D() {
   const ikLastResult = useAppStore((s) => s.ikLastResult);
   const ikWarning = useAppStore((s) => s.ikWarning);
   const ikTrajectory = useAppStore((s) => s.ikTrajectory);
+  const pickPointWorld = useAppStore((s) => s.pickPointWorld);
+  const placePointWorld = useAppStore((s) => s.placePointWorld);
+  const pickPlaceGizmoTarget = useAppStore((s) => s.pickPlaceGizmoTarget);
+  const pickPlacePlan = useAppStore((s) => s.pickPlacePlan);
+  const pickPlacePlaying = useAppStore((s) => s.pickPlacePlaying);
+  const pickPlaceTimeSec = useAppStore((s) => s.pickPlaceTimeSec);
   const cadStatus = useAppStore((s) => s.cadStatus);
   const cadError = useAppStore((s) => s.cadError);
   const activeAssetUrl = useAppStore((s) => s.activeAssetUrl);
@@ -102,6 +108,28 @@ export function Viewport3D() {
           isLiveDrag: true,
           animate: false,
         });
+      },
+    });
+    manager.setPickPlaceCallbacks({
+      onPickDrag: (worldPos) => {
+        useAppStore.getState().setPickPointWorld(worldPos);
+      },
+      onPickCommit: (worldPos) => {
+        const s = useAppStore.getState();
+        s.setPickPointWorld(worldPos);
+        if (s.motionTab === 'path') {
+          s.generatePickPlacePath();
+        }
+      },
+      onPlaceDrag: (worldPos) => {
+        useAppStore.getState().setPlacePointWorld(worldPos);
+      },
+      onPlaceCommit: (worldPos) => {
+        const s = useAppStore.getState();
+        s.setPlacePointWorld(worldPos);
+        if (s.motionTab === 'path') {
+          s.generatePickPlacePath();
+        }
       },
     });
 
@@ -318,6 +346,21 @@ export function Viewport3D() {
     return () => cancelAnimationFrame(rafId);
   }, [hasActiveTrajectory]);
 
+  // Smooth Pick & Place trajectory playback RAF loop (runs only while playing)
+  useEffect(() => {
+    if (!pickPlacePlaying) return;
+    let rafId = 0;
+    let lastTime = performance.now();
+    const tick = (now: number) => {
+      const dtSec = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      useAppStore.getState().stepPickPlacePlayback(dtSec);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [pickPlacePlaying]);
+
   useEffect(() => {
     if (cadStatus !== 'loaded') return;
     managerRef.current?.syncFromPlacements(components, fk.effectiveLocalTransforms);
@@ -337,8 +380,33 @@ export function Viewport3D() {
   }, [cadStatus, ikEnabled, motionTab, tcpPose, ikTargetWorld, ikLastResult]);
 
   useEffect(() => {
+    if (cadStatus !== 'loaded') return;
+    managerRef.current?.setPickPlaceVisuals({
+      visible: motionTab === 'path' || pickPlacePlaying,
+      pickWorld: pickPointWorld,
+      placeWorld: placePointWorld,
+      pickApproachWorld: pickPlacePlan?.pickApproachWorld ?? null,
+      placeApproachWorld: pickPlacePlan?.placeApproachWorld ?? null,
+      gizmoTarget: pickPlaceGizmoTarget,
+      tcpPathSamples: pickPlacePlan?.tcpPathSamples ?? [],
+      currentTimeSec: pickPlaceTimeSec,
+      planValid: pickPlacePlan ? pickPlacePlan.valid : null,
+      blocked: Boolean(pickPlacePlan?.blocked),
+    });
+  }, [
+    cadStatus,
+    motionTab,
+    pickPlacePlaying,
+    pickPointWorld,
+    placePointWorld,
+    pickPlaceGizmoTarget,
+    pickPlacePlan,
+    pickPlaceTimeSec,
+  ]);
+
+  useEffect(() => {
     managerRef.current?.setSelected(selectedComponentId);
-    if (ikEnabled) return;
+    if (ikEnabled || pickPlaceGizmoTarget !== 'none') return;
     const comp = selectedComponentId ? components[selectedComponentId] : undefined;
     const canEdit = Boolean(comp && !comp.locked && comp.visible);
     managerRef.current?.setTransformGizmo(
@@ -347,15 +415,27 @@ export function Viewport3D() {
       selectedComponentId,
       canEdit,
     );
-  }, [selectedComponentId, transformMode, transformSpace, components, ikEnabled]);
+  }, [
+    selectedComponentId,
+    transformMode,
+    transformSpace,
+    components,
+    ikEnabled,
+    pickPlaceGizmoTarget,
+  ]);
 
-  const modeCue = ikEnabled
-    ? 'IK Target'
-    : transformMode === 'translate'
-      ? `Move · ${transformSpace === 'world' ? 'World' : 'Local'}`
-      : transformMode === 'rotate'
-        ? `Rotate · ${transformSpace === 'world' ? 'World' : 'Local'}`
-        : null;
+  const modeCue =
+    pickPlaceGizmoTarget === 'pick'
+      ? 'Pick Point'
+      : pickPlaceGizmoTarget === 'place'
+        ? 'Place Point'
+        : ikEnabled
+          ? 'IK Target'
+          : transformMode === 'translate'
+            ? `Move · ${transformSpace === 'world' ? 'World' : 'Local'}`
+            : transformMode === 'rotate'
+              ? `Rotate · ${transformSpace === 'world' ? 'World' : 'Local'}`
+              : null;
 
   return (
     <main className="viewport">

@@ -17,12 +17,25 @@ import {
 } from '../core/config/ConfigurationManager';
 import {
   computeJ4GroundPitchRad,
+  detectJ4AzimuthSide,
   solveJ4ForGroundPitch,
 } from '../core/kinematics/J4OrientationLock';
 import {
   getDefaultEndEffector,
 } from '../core/kinematics/InverseKinematicsSolver';
 import { planSmoothIkMotion } from '../core/kinematics/SingularityGuard';
+import {
+  createEmptyMotorRpm,
+  createEmptyMotorRpmStats,
+  DEFAULT_DWELL_SEC,
+  DEFAULT_LIFT_HEIGHT_M,
+  DEFAULT_MOTION_LIMITS,
+  DEFAULT_MOTOR_MAX_RPM_LIMITS,
+  DEFAULT_PICK_WORLD_M,
+  DEFAULT_PLACE_WORLD_M,
+  evaluatePickPlacePlan,
+  planPickAndPlace,
+} from '../core/trajectory/PickPlacePlanner';
 import {
   computeEndEffectorWorldPose,
   computeForwardKinematics,
@@ -33,7 +46,11 @@ import {
   JOINT_ORDER,
 } from '../core/kinematics/KinematicsEngine';
 import { stepJointMotor } from '../core/simulation/MotorSimulator';
-import { defaultTransmissionModel } from '../core/transmission/TransmissionModel';
+import {
+  defaultTransmissionModel,
+  radPerSecToRpm,
+  rpmToRadPerSec,
+} from '../core/transmission/TransmissionModel';
 import type {
   Esp32TelemetryPacket,
   HardwareConnectionState,
@@ -59,6 +76,10 @@ import type {
   JointId,
   LocalTransform,
   MotionPanelTab,
+  MotionProfileType,
+  MotorRpmStats,
+  PickPlaceGizmoTarget,
+  PickPlacePlan,
   TransformMode,
   TransformSpace,
   TransmissionDef,
@@ -121,6 +142,7 @@ export interface AppDataState {
   ikTargetPitchDeg: number;
   j4OrientationLockEnabled: boolean;
   j4LockedAngleDeg: number;
+  safePostureEnabled: boolean;
   ikBranchPreference: IkBranchPreference;
   ikLastBranchKey: string | null;
   ikEndEffector: EndEffectorConfig | null;
@@ -128,6 +150,22 @@ export interface AppDataState {
   ikLastResult: IkSolveResult | null;
   ikWarning: string | null;
   ikTrajectory: IkTrajectoryState | null;
+  pickPointWorld: Vec3;
+  placePointWorld: Vec3;
+  pickPlaceLiftHeightM: number;
+  pickPlaceDwellSec: number;
+  pickPlaceSpeedScale: number;
+  pickPlaceReturnToApproach: boolean;
+  pickPlaceLoop: boolean;
+  pickPlaceGizmoTarget: PickPlaceGizmoTarget;
+  pickPlacePlan: PickPlacePlan | null;
+  pickPlaceDirty: boolean;
+  pickPlacePlaying: boolean;
+  pickPlaceTimeSec: number;
+  pickPlaceProfileType: MotionProfileType;
+  liveMotorRpm: Record<JointId, number>;
+  motorRpmStats: Record<JointId, MotorRpmStats>;
+  motorMaxRpmLimits: Record<JointId, number>;
   hardwarePanelOpen: boolean;
   hardwareState: HardwareConnectionState;
   hardwareTransport: HardwareTransport;
@@ -222,6 +260,7 @@ export interface AppStore extends AppDataState {
     options?: { animate?: boolean },
   ) => void;
   lockJ4ToCurrentAngle: () => void;
+  setSafePostureEnabled: (enabled: boolean) => void;
   setIkBranchPreference: (pref: IkBranchPreference) => void;
   setIkEndEffector: (config: EndEffectorConfig) => void;
   snapIkTargetToCurrentTcp: () => void;
@@ -247,6 +286,32 @@ export interface AppStore extends AppDataState {
   stepIkTrajectory: (dtSec: number) => void;
   cancelIkTrajectory: () => void;
   clearIkWarning: () => void;
+
+  // Pick & Place smooth path generation & playback
+  setPickPointWorld: (pos: Vec3) => void;
+  setPlacePointWorld: (pos: Vec3) => void;
+  swapPickPlacePoints: () => void;
+  setPickFromCurrentTcp: () => void;
+  setPlaceFromCurrentTcp: () => void;
+  setPickPlaceOptions: (
+    opts: Partial<{
+      liftHeightM: number;
+      dwellSec: number;
+      speedScale: number;
+      returnToApproach: boolean;
+      loop: boolean;
+      profileType: MotionProfileType;
+    }>,
+  ) => void;
+  setPickPlaceGizmoTarget: (target: PickPlaceGizmoTarget) => void;
+  generatePickPlacePath: () => PickPlacePlan | null;
+  playPickPlacePath: () => void;
+  pausePickPlacePath: () => void;
+  stopPickPlacePath: (resetToStart?: boolean) => void;
+  scrubPickPlacePath: (timeSec: number) => void;
+  stepPickPlacePlayback: (dtSec: number) => void;
+  resetMotorRpmStats: () => void;
+  setMotorMaxRpmLimit: (id: JointId, maxRpm: number) => void;
 
   // ESP32-C6 live hardware telemetry & control
   setHardwarePanelOpen: (open: boolean) => void;
@@ -366,6 +431,7 @@ export function createInitialState(): AppDataState {
     ikTargetPitchDeg: 0,
     j4OrientationLockEnabled: false,
     j4LockedAngleDeg: 0,
+    safePostureEnabled: true,
     ikBranchPreference: 'auto',
     ikLastBranchKey: null,
     ikEndEffector: null,
@@ -373,6 +439,22 @@ export function createInitialState(): AppDataState {
     ikLastResult: null,
     ikWarning: null,
     ikTrajectory: null,
+    pickPointWorld: [...DEFAULT_PICK_WORLD_M],
+    placePointWorld: [...DEFAULT_PLACE_WORLD_M],
+    pickPlaceLiftHeightM: DEFAULT_LIFT_HEIGHT_M,
+    pickPlaceDwellSec: DEFAULT_DWELL_SEC,
+    pickPlaceSpeedScale: 1.0,
+    pickPlaceReturnToApproach: true,
+    pickPlaceLoop: false,
+    pickPlaceGizmoTarget: 'none',
+    pickPlacePlan: null,
+    pickPlaceDirty: true,
+    pickPlacePlaying: false,
+    pickPlaceTimeSec: 0,
+    pickPlaceProfileType: 'scurve',
+    liveMotorRpm: createEmptyMotorRpm(),
+    motorRpmStats: createEmptyMotorRpmStats(),
+    motorMaxRpmLimits: { ...DEFAULT_MOTOR_MAX_RPM_LIMITS },
     hardwarePanelOpen: false,
     hardwareState: 'disconnected',
     hardwareTransport: 'serial',
@@ -424,6 +506,31 @@ function syncIkTargetToTcp(
   return computeTcpWorld(components, joints, transmissions, s.ikEndEffector) ?? s.ikTargetWorld;
 }
 
+function updateMotorRpmTracking(
+  prevStats: Record<JointId, MotorRpmStats>,
+  currentRpm: Record<JointId, number>,
+): Record<JointId, MotorRpmStats> {
+  const next: Record<JointId, MotorRpmStats> = {
+    J1: prevStats.J1,
+    J2: prevStats.J2,
+    J3: prevStats.J3,
+    J4: prevStats.J4,
+  };
+  let changed = false;
+  for (const jid of JOINT_ORDER) {
+    const rpm = Number.isFinite(currentRpm[jid]) ? currentRpm[jid] : 0;
+    const prev = prevStats[jid];
+    const minRpm = Math.min(prev.minRpm, rpm);
+    const maxRpm = Math.max(prev.maxRpm, rpm);
+    const peakAbsRpm = Math.max(prev.peakAbsRpm, Math.abs(rpm));
+    if (minRpm !== prev.minRpm || maxRpm !== prev.maxRpm || peakAbsRpm !== prev.peakAbsRpm) {
+      next[jid] = { minRpm, maxRpm, peakAbsRpm };
+      changed = true;
+    }
+  }
+  return changed ? next : prevStats;
+}
+
 function applyJ4LockIfEnabled(
   components: Record<string, ComponentPlacement>,
   joints: Record<JointId, JointDef>,
@@ -433,11 +540,14 @@ function applyJ4LockIfEnabled(
   lockedAngleDeg: number,
 ): { joints: Record<JointId, JointDef>; warnings: Record<JointId, string | null> } {
   if (!enabled) return { joints, warnings };
+  const side = detectJ4AzimuthSide(components, joints, transmissions);
   const sol = solveJ4ForGroundPitch(
     components,
     joints,
     transmissions,
     (lockedAngleDeg * Math.PI) / 180,
+    undefined,
+    side,
   );
   if (!sol) return { joints, warnings };
   const nextJoints = {
@@ -912,6 +1022,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
         ikLastResult: null,
         ikTrajectory: null,
+        pickPlacePlaying: false,
       };
     }),
 
@@ -957,14 +1068,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
         ikLastResult: null,
         ikTrajectory: null,
+        pickPlacePlaying: false,
       };
     }),
 
   setJointMotorVelocityRad: (id, velocityRadPerSec) =>
     set((s) => {
       if (!Number.isFinite(velocityRadPerSec)) return s;
+      const limitRad = rpmToRadPerSec(Math.max(5, s.motorMaxRpmLimits[id] ?? 600));
+      const clamped = Math.max(-limitRad, Math.min(limitRad, velocityRadPerSec));
       return {
-        joints: { ...s.joints, [id]: { ...s.joints[id], motorVelocityRadPerSec: velocityRadPerSec } },
+        joints: { ...s.joints, [id]: { ...s.joints[id], motorVelocityRadPerSec: clamped } },
       };
     }),
 
@@ -985,6 +1099,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
         runningJoints: { ...s.runningJoints, [id]: running },
         jointWarnings: running ? { ...s.jointWarnings, [id]: null } : s.jointWarnings,
         ikTrajectory: running ? null : s.ikTrajectory,
+        pickPlacePlaying: running ? false : s.pickPlacePlaying,
+        liveMotorRpm: running
+          ? s.liveMotorRpm
+          : { ...s.liveMotorRpm, [id]: 0 },
       };
     }),
 
@@ -1001,6 +1119,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({
       runningJoints: { J1: false, J2: false, J3: false, J4: false },
       ikTrajectory: null,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
     }),
 
   homeAllJoints: () =>
@@ -1032,6 +1152,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikWarning: null,
         ikTrajectory: null,
         ikLastBranchKey: null,
+        pickPlacePlaying: false,
+        pickPlaceDirty: true,
+        pickPlaceTimeSec: 0,
+        liveMotorRpm: createEmptyMotorRpm(),
+        motorRpmStats: createEmptyMotorRpmStats(),
       };
     }),
 
@@ -1041,6 +1166,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const baseJoints = { ...s.joints };
       const nextRunning = { ...s.runningJoints };
       const baseWarnings = { ...s.jointWarnings };
+      const nextRpm = createEmptyMotorRpm();
 
       for (const jid of JOINT_ORDER) {
         if (!s.runningJoints[jid]) continue;
@@ -1052,6 +1178,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         changed = true;
         baseJoints[jid] = { ...s.joints[jid], motorAngleRad: step.motorAngleRad };
         nextRunning[jid] = step.isRunning;
+        if (step.isRunning) {
+          nextRpm[jid] = radPerSecToRpm(baseJoints[jid].motorVelocityRadPerSec);
+        }
         if (step.limitWarning) baseWarnings[jid] = step.limitWarning;
       }
 
@@ -1071,12 +1200,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
         jointWarnings: locked.warnings,
         ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
         ikLastResult: null,
+        liveMotorRpm: nextRpm,
+        motorRpmStats: updateMotorRpmTracking(s.motorRpmStats, nextRpm),
       };
     }),
 
   setMotionTab: (motionTab) =>
     set((s) => {
-      if (motionTab !== 'ik') return { motionTab };
+      const nextGizmo = motionTab === 'path' ? s.pickPlaceGizmoTarget : 'none';
+      if (motionTab !== 'ik') {
+        return { motionTab, pickPlaceGizmoTarget: nextGizmo };
+      }
       let ee = s.ikEndEffector;
       if (!ee || !s.components[ee.componentId]) {
         ee = getDefaultEndEffector(s.components, s.joints, s.transmissions);
@@ -1084,6 +1218,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const targetWorld = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
       return {
         motionTab,
+        pickPlaceGizmoTarget: 'none',
         ikEndEffector: ee,
         ikTargetWorld: targetWorld ?? s.ikTargetWorld,
       };
@@ -1121,6 +1256,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
     set({
       ikEnabled: true,
+      pickPlaceGizmoTarget: 'none',
       motionTab: 'ik',
       ikEndEffector: ee,
       ikTargetWorld: targetWorld,
@@ -1140,7 +1276,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
     })),
 
   setIkSolverMode: (ikSolverMode) =>
-    set({ ikSolverMode, ikLastResult: null, ikWarning: null, ikTrajectory: null }),
+    set({
+      ikSolverMode,
+      ikLastResult: null,
+      ikWarning: null,
+      ikTrajectory: null,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+    }),
 
   setJ4OrientationLock: (enabled, angleDeg, options) => {
     const s = get();
@@ -1155,7 +1298,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
         j4LockedAngleDeg: nextAngleDeg,
         ikPitchMode: 'auto',
         ikTargetPitchDeg: nextAngleDeg,
+        pickPlacePlaying: false,
+        pickPlaceDirty: true,
       });
+      if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+        get().generatePickPlacePath();
+      }
       return;
     }
 
@@ -1165,6 +1313,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ikPitchMode: 'fixed',
       ikTargetPitchDeg: nextAngleDeg,
       runningJoints: { ...s.runningJoints, J4: false },
+      pickPlacePlaying: false,
+      pickPlaceDirty: true,
     });
 
     const cur = get();
@@ -1191,14 +1341,30 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ikLastResult: null,
       ikTrajectory: null,
     });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
   },
 
   lockJ4ToCurrentAngle: () => {
     const s = get();
-    const rad = computeJ4GroundPitchRad(s.components, s.joints, s.transmissions);
+    const side = detectJ4AzimuthSide(s.components, s.joints, s.transmissions);
+    const rad = computeJ4GroundPitchRad(s.components, s.joints, s.transmissions, undefined, side);
     if (rad === null) return;
     const deg = Math.round(((rad * 180) / Math.PI) * 10) / 10;
     get().setJ4OrientationLock(true, deg);
+  },
+
+  setSafePostureEnabled: (safePostureEnabled) => {
+    set({
+      safePostureEnabled,
+      ikLastBranchKey: null,
+      pickPlacePlaying: false,
+      pickPlaceDirty: true,
+    });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
   },
 
   setIkPitchMode: (ikPitchMode) => {
@@ -1214,6 +1380,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => ({
       ikBranchPreference,
       ikLastBranchKey: ikBranchPreference === 'auto' ? null : s.ikLastBranchKey,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
     }));
     const s = get();
     if (s.ikTargetWorld && s.ikEndEffector) {
@@ -1239,6 +1407,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ikWarning: null,
       ikTrajectory: null,
       ikLastBranchKey: null,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
     });
   },
 
@@ -1302,6 +1472,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       isLiveDrag,
       j4LockEnabled: s.j4OrientationLockEnabled,
       j4LockedAngleDeg: s.j4LockedAngleDeg,
+      enforceSafePosture: s.safePostureEnabled,
     });
 
     if (plan.blocked) {
@@ -1358,6 +1529,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         },
         ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
         runningJoints: { J1: false, J2: false, J3: false, J4: false },
+        pickPlacePlaying: false,
       });
       return plan.result;
     }
@@ -1382,6 +1554,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ikWarning: null,
       ikTrajectory: null,
       ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
+      pickPlacePlaying: false,
     });
     return plan.result;
   },
@@ -1422,6 +1595,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
 
       const nextJoints = { ...s.joints };
+      const effDt = Math.min(Math.max(dtSec, 0), 0.05);
       if (segIdx > lastSeg) {
         const finalWp = traj.waypoints[traj.waypoints.length - 1];
         for (const jid of traj.activeJointIds) {
@@ -1433,18 +1607,25 @@ export const useAppStore = create<AppStore>((set, get) => ({
         return {
           joints: nextJoints,
           ikTrajectory: null,
+          liveMotorRpm: createEmptyMotorRpm(),
         };
       }
 
       const wA = traj.waypoints[segIdx];
       const wB = traj.waypoints[segIdx + 1];
+      const nextRpm = createEmptyMotorRpm();
       for (const jid of traj.activeJointIds) {
+        const prevM = s.joints[jid].motorAngleRad;
         const mA = wA[jid] ?? nextJoints[jid].motorAngleRad;
         const mB = wB[jid] ?? mA;
+        const nextM = mA + (mB - mA) * segProg;
         nextJoints[jid] = {
           ...nextJoints[jid],
-          motorAngleRad: mA + (mB - mA) * segProg,
+          motorAngleRad: nextM,
         };
+        if (effDt > 1e-6) {
+          nextRpm[jid] = radPerSecToRpm((nextM - prevM) / effDt);
+        }
       }
 
       return {
@@ -1454,11 +1635,330 @@ export const useAppStore = create<AppStore>((set, get) => ({
           segmentIndex: segIdx,
           segmentProgress: segProg,
         },
+        liveMotorRpm: nextRpm,
+        motorRpmStats: updateMotorRpmTracking(s.motorRpmStats, nextRpm),
       };
     }),
 
   cancelIkTrajectory: () => set({ ikTrajectory: null }),
   clearIkWarning: () => set({ ikWarning: null }),
+
+  setPickPointWorld: (pos) => {
+    const safe: Vec3 = [pos[0], pos[1], pos[2]];
+    if (!safe.every((v) => Number.isFinite(v))) return;
+    set({
+      pickPointWorld: safe,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+    });
+  },
+
+  setPlacePointWorld: (pos) => {
+    const safe: Vec3 = [pos[0], pos[1], pos[2]];
+    if (!safe.every((v) => Number.isFinite(v))) return;
+    set({
+      placePointWorld: safe,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+    });
+  },
+
+  swapPickPlacePoints: () =>
+    set((s) => ({
+      pickPointWorld: [...s.placePointWorld],
+      placePointWorld: [...s.pickPointWorld],
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+    })),
+
+  setPickFromCurrentTcp: () => {
+    const s = get();
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    const tcp = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
+    if (!tcp) return;
+    set({
+      ikEndEffector: ee,
+      pickPointWorld: tcp,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+    });
+  },
+
+  setPlaceFromCurrentTcp: () => {
+    const s = get();
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    const tcp = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
+    if (!tcp) return;
+    set({
+      ikEndEffector: ee,
+      placePointWorld: tcp,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+    });
+  },
+
+  setPickPlaceOptions: (opts) => {
+    const prev = get();
+    const nextLift =
+      opts.liftHeightM !== undefined && Number.isFinite(opts.liftHeightM)
+        ? Math.max(0.01, Math.min(0.25, opts.liftHeightM))
+        : prev.pickPlaceLiftHeightM;
+    const nextDwell =
+      opts.dwellSec !== undefined && Number.isFinite(opts.dwellSec)
+        ? Math.max(0, Math.min(3.0, opts.dwellSec))
+        : prev.pickPlaceDwellSec;
+    const nextSpeed =
+      opts.speedScale !== undefined && Number.isFinite(opts.speedScale)
+        ? Math.max(0.25, Math.min(2.5, opts.speedScale))
+        : prev.pickPlaceSpeedScale;
+    const nextRetreat =
+      opts.returnToApproach !== undefined
+        ? opts.returnToApproach
+        : prev.pickPlaceReturnToApproach;
+    const nextLoop = opts.loop !== undefined ? opts.loop : prev.pickPlaceLoop;
+    const nextProfile = opts.profileType ?? prev.pickPlaceProfileType;
+
+    const profileChanged = nextProfile !== prev.pickPlaceProfileType;
+    const geometryChanged =
+      nextLift !== prev.pickPlaceLiftHeightM ||
+      nextDwell !== prev.pickPlaceDwellSec ||
+      nextRetreat !== prev.pickPlaceReturnToApproach ||
+      profileChanged;
+
+    set({
+      pickPlaceLiftHeightM: nextLift,
+      pickPlaceDwellSec: nextDwell,
+      pickPlaceSpeedScale: nextSpeed,
+      pickPlaceReturnToApproach: nextRetreat,
+      pickPlaceLoop: nextLoop,
+      pickPlaceProfileType: nextProfile,
+      pickPlaceDirty: geometryChanged ? true : prev.pickPlaceDirty,
+      pickPlacePlaying: geometryChanged ? false : prev.pickPlacePlaying,
+      liveMotorRpm: geometryChanged ? createEmptyMotorRpm() : prev.liveMotorRpm,
+    });
+
+    if (profileChanged && get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  setPickPlaceGizmoTarget: (target) =>
+    set((s) => ({
+      pickPlaceGizmoTarget: target,
+      ikEnabled: target !== 'none' ? false : s.ikEnabled,
+    })),
+
+  generatePickPlacePath: () => {
+    const s = get();
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    if (!ee) return null;
+
+    const plan = planPickAndPlace({
+      placements: s.components,
+      joints: s.joints,
+      transmissions: s.transmissions,
+      endEffector: ee,
+      pickWorld: s.pickPointWorld,
+      placeWorld: s.placePointWorld,
+      liftHeightM: s.pickPlaceLiftHeightM,
+      dwellSec: s.pickPlaceDwellSec,
+      returnToApproach: s.pickPlaceReturnToApproach,
+      motionLimits: DEFAULT_MOTION_LIMITS,
+      solverMode: s.ikSolverMode,
+      pitchMode: s.ikPitchMode,
+      targetPitchRad: (s.ikTargetPitchDeg * Math.PI) / 180,
+      branchPreference: s.ikBranchPreference,
+      preferredBranchKey: s.ikLastBranchKey,
+      j4LockEnabled: s.j4OrientationLockEnabled,
+      j4LockedAngleDeg: s.j4LockedAngleDeg,
+      enforceSafePosture: s.safePostureEnabled,
+      profileType: s.pickPlaceProfileType,
+      motorMaxRpmLimits: s.motorMaxRpmLimits,
+    });
+
+    set({
+      ikEndEffector: ee,
+      pickPlacePlan: plan,
+      pickPlaceDirty: false,
+      pickPlacePlaying: false,
+      pickPlaceTimeSec: 0,
+    });
+    return plan;
+  },
+
+  playPickPlacePath: () => {
+    let s = get();
+    if (!s.pickPlacePlan || !s.pickPlacePlan.valid || s.pickPlaceDirty) {
+      const generated = get().generatePickPlacePath();
+      if (!generated || !generated.valid) return;
+      s = get();
+    }
+    const plan = s.pickPlacePlan;
+    if (!plan || !plan.valid || plan.totalDurationSec <= 1e-6) return;
+
+    const restartFromZero = s.pickPlaceTimeSec >= plan.totalDurationSec - 1e-4;
+    set({
+      pickPlaceTimeSec: restartFromZero ? 0 : s.pickPlaceTimeSec,
+      pickPlacePlaying: true,
+      runningJoints: { J1: false, J2: false, J3: false, J4: false },
+      ikTrajectory: null,
+    });
+  },
+
+  pausePickPlacePath: () =>
+    set({ pickPlacePlaying: false, liveMotorRpm: createEmptyMotorRpm() }),
+
+  stopPickPlacePath: (resetToStart = true) =>
+    set((s) => {
+      if (!resetToStart || !s.pickPlacePlan || !s.pickPlacePlan.valid) {
+        return {
+          pickPlacePlaying: false,
+          pickPlaceTimeSec: 0,
+          liveMotorRpm: createEmptyMotorRpm(),
+        };
+      }
+      const nextJoints = { ...s.joints };
+      const nextWarnings = { ...s.jointWarnings };
+      for (const jid of s.pickPlacePlan.activeJointIds) {
+        const m = s.pickPlacePlan.startMotorAnglesRad[jid];
+        if (m !== undefined && Number.isFinite(m)) {
+          nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: m };
+          nextWarnings[jid] = null;
+        }
+      }
+      const locked = applyJ4LockIfEnabled(
+        s.components,
+        nextJoints,
+        s.transmissions,
+        nextWarnings,
+        s.j4OrientationLockEnabled,
+        s.j4LockedAngleDeg,
+      );
+      return {
+        joints: locked.joints,
+        jointWarnings: locked.warnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        pickPlacePlaying: false,
+        pickPlaceTimeSec: 0,
+        liveMotorRpm: createEmptyMotorRpm(),
+      };
+    }),
+
+  scrubPickPlacePath: (timeSec) =>
+    set((s) => {
+      const plan = s.pickPlacePlan;
+      if (!plan || !plan.valid) {
+        return { pickPlacePlaying: false, liveMotorRpm: createEmptyMotorRpm() };
+      }
+      const evalPose = evaluatePickPlacePlan(plan, timeSec);
+      const nextJoints = { ...s.joints };
+      const nextWarnings = { ...s.jointWarnings };
+      for (const jid of plan.activeJointIds) {
+        const m = evalPose.motorAnglesRad[jid];
+        if (m !== undefined && Number.isFinite(m)) {
+          nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: m };
+          nextWarnings[jid] = null;
+        }
+      }
+      return {
+        joints: nextJoints,
+        jointWarnings: nextWarnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, nextJoints, s.transmissions),
+        pickPlacePlaying: false,
+        pickPlaceTimeSec: evalPose.clampedTimeSec,
+        liveMotorRpm: createEmptyMotorRpm(),
+      };
+    }),
+
+  stepPickPlacePlayback: (dtSec) =>
+    set((s) => {
+      if (!s.pickPlacePlaying || !s.pickPlacePlan || !s.pickPlacePlan.valid) {
+        return s.pickPlacePlaying
+          ? { pickPlacePlaying: false, liveMotorRpm: createEmptyMotorRpm() }
+          : s;
+      }
+      const plan = s.pickPlacePlan;
+      const totalDur = plan.totalDurationSec;
+      if (totalDur <= 1e-6) {
+        return { pickPlacePlaying: false, liveMotorRpm: createEmptyMotorRpm() };
+      }
+
+      const safeDt = Math.min(Math.max(dtSec, 0), 0.05) * s.pickPlaceSpeedScale;
+      let nextTime = s.pickPlaceTimeSec + safeDt;
+      let stillPlaying = true;
+      if (nextTime >= totalDur) {
+        if (s.pickPlaceLoop) {
+          nextTime = nextTime % totalDur;
+        } else {
+          nextTime = totalDur;
+          stillPlaying = false;
+        }
+      }
+
+      const evalPose = evaluatePickPlacePlan(plan, nextTime);
+      const nextJoints = { ...s.joints };
+      const nextWarnings = { ...s.jointWarnings };
+      for (const jid of plan.activeJointIds) {
+        const m = evalPose.motorAnglesRad[jid];
+        if (m !== undefined && Number.isFinite(m)) {
+          nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: m };
+          nextWarnings[jid] = null;
+        }
+      }
+
+      const scaledRpm: Record<JointId, number> = stillPlaying
+        ? {
+            J1: evalPose.motorRpm.J1 * s.pickPlaceSpeedScale,
+            J2: evalPose.motorRpm.J2 * s.pickPlaceSpeedScale,
+            J3: evalPose.motorRpm.J3 * s.pickPlaceSpeedScale,
+            J4: evalPose.motorRpm.J4 * s.pickPlaceSpeedScale,
+          }
+        : createEmptyMotorRpm();
+
+      return {
+        joints: nextJoints,
+        jointWarnings: nextWarnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, nextJoints, s.transmissions),
+        pickPlaceTimeSec: evalPose.clampedTimeSec,
+        pickPlacePlaying: stillPlaying,
+        liveMotorRpm: scaledRpm,
+        motorRpmStats: updateMotorRpmTracking(s.motorRpmStats, scaledRpm),
+      };
+    }),
+
+  resetMotorRpmStats: () => set({ motorRpmStats: createEmptyMotorRpmStats() }),
+
+  setMotorMaxRpmLimit: (id, maxRpm) => {
+    if (!Number.isFinite(maxRpm)) return;
+    const clampedRpm = Math.max(5, Math.min(600, maxRpm));
+    const limitRad = rpmToRadPerSec(clampedRpm);
+    set((s) => {
+      const currVel = s.joints[id].motorVelocityRadPerSec;
+      const nextVel = Math.max(-limitRad, Math.min(limitRad, currVel));
+      return {
+        motorMaxRpmLimits: { ...s.motorMaxRpmLimits, [id]: clampedRpm },
+        joints:
+          nextVel === currVel
+            ? s.joints
+            : { ...s.joints, [id]: { ...s.joints[id], motorVelocityRadPerSec: nextVel } },
+        pickPlaceDirty: true,
+        pickPlacePlaying: false,
+        liveMotorRpm: createEmptyMotorRpm(),
+      };
+    });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
 
   setHardwarePanelOpen: (hardwarePanelOpen) => set({ hardwarePanelOpen }),
   setHardwareState: (hardwareState, error = null) =>

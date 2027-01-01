@@ -1,6 +1,7 @@
 package com.digitaltwin.armremote
 
 import android.Manifest
+import android.content.ActivityNotFoundException
 import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
@@ -10,22 +11,42 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.tooling.preview.Preview
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
@@ -42,10 +63,19 @@ import com.digitaltwin.armremote.ui.components.ConnectionSheetContent
 import com.digitaltwin.armremote.ui.components.FkControlScreen
 import com.digitaltwin.armremote.ui.components.IkControlScreen
 import com.digitaltwin.armremote.ui.components.TopControlBar
+import com.digitaltwin.armremote.ui.theme.AccentBlue
 import com.digitaltwin.armremote.ui.theme.ArmRemoteTheme
 import com.digitaltwin.armremote.ui.theme.BgApp
+import com.digitaltwin.armremote.ui.theme.BgSurface
+import com.digitaltwin.armremote.ui.theme.BorderHairline
+import com.digitaltwin.armremote.ui.theme.TextMuted
+import com.digitaltwin.armremote.ui.theme.TextPrimary
+import com.digitaltwin.armremote.ui.theme.TextSecondary
+import com.digitaltwin.armremote.update.AppUpdateManager
+import com.digitaltwin.armremote.update.UpdateStatus
 import com.digitaltwin.armremote.viewmodel.ArmRemoteViewModel
 import com.digitaltwin.armremote.viewmodel.ControlMode
+import java.io.File
 
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -91,6 +121,53 @@ private fun ArmRemoteRoot(
 
     val state by vm.uiState.collectAsStateWithLifecycle()
     var showConnectionSheet by remember { mutableStateOf(false) }
+    var pendingInstallApkPath by remember { mutableStateOf<String?>(null) }
+
+    fun launchApkInstaller(apkPath: String) {
+        val file = File(apkPath)
+        if (!file.exists()) {
+            vm.setError("Downloaded APK file is no longer available. Please download again.")
+            return
+        }
+        try {
+            context.startActivity(AppUpdateManager.createInstallIntent(context, file))
+        } catch (_: ActivityNotFoundException) {
+            vm.setError("No package installer activity available on this device.")
+        } catch (e: SecurityException) {
+            vm.setError(e.message ?: "Unable to launch package installer.")
+        }
+    }
+
+    val unknownSourcesLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+    ) {
+        val apkPath = pendingInstallApkPath
+        pendingInstallApkPath = null
+        if (apkPath != null && AppUpdateManager.canInstallPackages(context)) {
+            launchApkInstaller(apkPath)
+        }
+    }
+
+    fun triggerInstall(apkPath: String) {
+        if (AppUpdateManager.canInstallPackages(context)) {
+            launchApkInstaller(apkPath)
+        } else {
+            pendingInstallApkPath = apkPath
+            try {
+                unknownSourcesLauncher.launch(AppUpdateManager.createUnknownSourcesIntent(context))
+            } catch (_: ActivityNotFoundException) {
+                pendingInstallApkPath = null
+                vm.setError("Please enable 'Install unknown apps' for Arm Remote in Settings.")
+            }
+        }
+    }
+
+    LaunchedEffect(Unit) {
+        AppUpdateManager.cleanupStaleApks(context.applicationContext)
+        vm.checkForUpdates(silent = true)
+    }
+
+    val currentVersionLabel = "v${BuildConfig.VERSION_NAME} · build ${BuildConfig.VERSION_CODE}"
 
     var hasBtPermissions by remember {
         mutableStateOf(
@@ -131,6 +208,24 @@ private fun ArmRemoteRoot(
             onEStop = vm::sendEStop,
             onModeChange = vm::setMode,
         )
+
+        val bannerStatus = state.updateStatus
+        if (
+            !state.updateBannerDismissed &&
+            (
+                bannerStatus is UpdateStatus.Available ||
+                    bannerStatus is UpdateStatus.Downloading ||
+                    bannerStatus is UpdateStatus.Verifying ||
+                    bannerStatus is UpdateStatus.ReadyToInstall
+                )
+        ) {
+            UpdateBanner(
+                status = bannerStatus,
+                onDownload = { vm.downloadUpdate(context.applicationContext) },
+                onInstall = { path -> triggerInstall(path) },
+                onDismiss = vm::dismissUpdateBanner,
+            )
+        }
 
         when (state.mode) {
             ControlMode.FK -> FkControlScreen(
@@ -226,7 +321,104 @@ private fun ArmRemoteRoot(
                 vm.setBleScanning(false)
                 showConnectionSheet = false
             },
+            updateStatus = state.updateStatus,
+            currentVersionLabel = currentVersionLabel,
+            onCheckUpdates = { vm.checkForUpdates(silent = false) },
+            onDownloadUpdate = { vm.downloadUpdate(context.applicationContext) },
+            onInstallUpdate = { path -> triggerInstall(path) },
         )
+    }
+}
+
+@Composable
+private fun UpdateBanner(
+    status: UpdateStatus,
+    onDownload: () -> Unit,
+    onInstall: (String) -> Unit,
+    onDismiss: () -> Unit,
+) {
+    val label = when (status) {
+        is UpdateStatus.Available -> "Update v${status.release.versionName} available"
+        is UpdateStatus.Downloading -> "Downloading v${status.release.versionName} (${status.progressPercent}%)"
+        is UpdateStatus.Verifying -> "Verifying v${status.release.versionName}…"
+        is UpdateStatus.ReadyToInstall -> "v${status.release.versionName} ready to install"
+        else -> return
+    }
+    val actionLabel = when (status) {
+        is UpdateStatus.Available -> "Download"
+        is UpdateStatus.ReadyToInstall -> "Install"
+        else -> null
+    }
+    val canDismiss = status is UpdateStatus.Available || status is UpdateStatus.ReadyToInstall
+
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .background(BgSurface),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 12.dp, vertical = 6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+            Text(
+                text = label,
+                fontSize = 12.sp,
+                fontWeight = FontWeight.Medium,
+                color = TextPrimary,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f),
+            )
+            if (actionLabel != null) {
+                Surface(
+                    modifier = Modifier
+                        .defaultMinSize(minHeight = 40.dp)
+                        .clickable {
+                            when (status) {
+                                is UpdateStatus.Available -> onDownload()
+                                is UpdateStatus.ReadyToInstall -> onInstall(status.apkFilePath)
+                                else -> {}
+                            }
+                        },
+                    color = AccentBlue,
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Box(
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                        contentAlignment = Alignment.Center,
+                    ) {
+                        Text(
+                            text = actionLabel,
+                            fontSize = 12.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = TextPrimary,
+                        )
+                    }
+                }
+            }
+            if (canDismiss) {
+                Surface(
+                    modifier = Modifier
+                        .defaultMinSize(minWidth = 40.dp, minHeight = 40.dp)
+                        .clickable(onClick = onDismiss),
+                    color = BgApp,
+                    shape = RoundedCornerShape(6.dp),
+                    border = BorderStroke(1.dp, BorderHairline),
+                ) {
+                    Box(contentAlignment = Alignment.Center) {
+                        Text(
+                            text = "×",
+                            fontSize = 16.sp,
+                            color = TextSecondary,
+                        )
+                    }
+                }
+            }
+        }
+        HorizontalDivider(thickness = 1.dp, color = BorderHairline)
     }
 }
 
@@ -309,6 +501,8 @@ private fun ConnectionSheetPreview() {
             onRefreshPairedBt = {},
             onConnectClassicBt = {},
             onDisconnect = {},
+            updateStatus = UpdateStatus.Idle,
+            currentVersionLabel = "v1.1.0 · build 2",
         )
     }
 }

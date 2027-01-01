@@ -13,7 +13,10 @@ import {
   createRevADefaultJoints,
 } from '../core/kinematics/KinematicsEngine';
 import { getDrivingJointIds } from '../core/kinematics/InverseKinematicsSolver';
-import { computeJ4GroundPitchRad } from '../core/kinematics/J4OrientationLock';
+import {
+  computeJ4GroundPitchRad,
+  detectJ4AzimuthSide,
+} from '../core/kinematics/J4OrientationLock';
 import { createInitialState, useAppStore } from './useAppStore';
 import type { ComponentPlacement } from '../core/types';
 
@@ -725,7 +728,12 @@ describe('rev_C 4-DOF + J4 gripper holder store integration', () => {
 
     const getGroundDeg = () => {
       const s = useAppStore.getState();
-      return (computeJ4GroundPitchRad(s.components, s.joints, s.transmissions)! * 180) / Math.PI;
+      const side = detectJ4AzimuthSide(s.components, s.joints, s.transmissions);
+      return (
+        (computeJ4GroundPitchRad(s.components, s.joints, s.transmissions, undefined, side)! *
+          180) /
+        Math.PI
+      );
     };
 
     // Lock parallel to ground (0°) in FK mode
@@ -847,5 +855,223 @@ describe('rev_C 4-DOF + J4 gripper holder store integration', () => {
     expect(
       Math.hypot(tcp[0] - nextTarget[0], tcp[1] - nextTarget[1], tcp[2] - nextTarget[2]),
     ).toBeLessThan(0.001);
+  });
+
+  it('generates, plays, loops, scrubs, stops, and swaps Pick & Place trajectories with gizmo mutual exclusion', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+
+    // Mutual exclusion between Pick/Place gizmo and IK gizmo
+    useAppStore.getState().setMotionTab('path');
+    useAppStore.getState().setIkEnabled(true);
+    expect(useAppStore.getState().ikEnabled).toBe(true);
+    useAppStore.getState().setPickPlaceGizmoTarget('pick');
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('pick');
+    expect(useAppStore.getState().ikEnabled).toBe(false);
+    useAppStore.getState().setIkEnabled(true);
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('none');
+
+    // Swap Pick & Place marks plan dirty
+    const pBefore = [...useAppStore.getState().pickPointWorld];
+    const lBefore = [...useAppStore.getState().placePointWorld];
+    useAppStore.getState().swapPickPlacePoints();
+    expect(useAppStore.getState().pickPointWorld).toEqual(lBefore);
+    expect(useAppStore.getState().placePointWorld).toEqual(pBefore);
+    expect(useAppStore.getState().pickPlaceDirty).toBe(true);
+    useAppStore.getState().swapPickPlacePoints();
+
+    // Generate & play to completion
+    const plan = useAppStore.getState().generatePickPlacePath();
+    expect(plan?.valid).toBe(true);
+    expect(useAppStore.getState().pickPlaceDirty).toBe(false);
+
+    // Changing speedScale does NOT invalidate the generated path
+    useAppStore.getState().setPickPlaceOptions({ speedScale: 2.0 });
+    expect(useAppStore.getState().pickPlaceDirty).toBe(false);
+
+    useAppStore.getState().playPickPlacePath();
+    expect(useAppStore.getState().pickPlacePlaying).toBe(true);
+
+    let steps = 0;
+    while (useAppStore.getState().pickPlacePlaying && steps < 400) {
+      useAppStore.getState().stepPickPlacePlayback(0.04);
+      steps++;
+    }
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    expect(useAppStore.getState().pickPlaceTimeSec).toBeCloseTo(plan!.totalDurationSec, 5);
+
+    // Loop mode wraps time instead of stopping
+    useAppStore.getState().setPickPlaceOptions({ loop: true });
+    useAppStore.getState().playPickPlacePath();
+    expect(useAppStore.getState().pickPlacePlaying).toBe(true);
+    useAppStore.getState().scrubPickPlacePath(plan!.totalDurationSec - 0.02);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    useAppStore.setState({ pickPlacePlaying: true });
+    useAppStore.getState().stepPickPlacePlayback(0.04);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(true);
+    expect(useAppStore.getState().pickPlaceTimeSec).toBeLessThan(0.2);
+
+    // Stop resets to start pose
+    useAppStore.getState().stopPickPlacePath(true);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    expect(useAppStore.getState().pickPlaceTimeSec).toBe(0);
+    expect(useAppStore.getState().joints.J1.motorAngleRad).toBeCloseTo(
+      plan!.startMotorAnglesRad.J1 ?? 0,
+      6,
+    );
+  });
+
+  it('stops playback and regenerates Pick & Place path automatically when J4 lock is toggled or changed', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    const getGroundDeg = () => {
+      const s = useAppStore.getState();
+      const side = detectJ4AzimuthSide(s.components, s.joints, s.transmissions);
+      return (
+        (computeJ4GroundPitchRad(s.components, s.joints, s.transmissions, undefined, side)! *
+          180) /
+        Math.PI
+      );
+    };
+
+    const pUnlocked = useAppStore.getState().generatePickPlacePath();
+    expect(pUnlocked?.valid).toBe(true);
+    useAppStore.getState().playPickPlacePath();
+    useAppStore.getState().stepPickPlacePlayback(0.5);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(true);
+
+    // Turning on J4 lock at -90° stops active playback and regenerates a valid locked plan
+    useAppStore.getState().setJ4OrientationLock(true, -90);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    expect(useAppStore.getState().pickPlaceDirty).toBe(false);
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+    expect(useAppStore.getState().pickPlacePlan).not.toBe(pUnlocked);
+    expect(getGroundDeg()).toBeCloseTo(-90, 1);
+
+    // Play the regenerated locked plan and confirm J4 stays locked at -90°
+    useAppStore.getState().playPickPlacePath();
+    for (let i = 0; i < 60 && useAppStore.getState().pickPlacePlaying; i++) {
+      useAppStore.getState().stepPickPlacePlayback(0.05);
+      expect(getGroundDeg()).toBeCloseTo(-90, 1);
+    }
+
+    // Unlocking J4 stops playback and regenerates cleanly
+    useAppStore.getState().setJ4OrientationLock(false);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    expect(useAppStore.getState().pickPlaceDirty).toBe(false);
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+  });
+
+  it('defaults safePostureEnabled to true (J3 up, J2 back) and reports 0° live ground angle on back:dn', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+
+    expect(useAppStore.getState().safePostureEnabled).toBe(true);
+    useAppStore.getState().setJ4OrientationLock(true, 0);
+    const res = useAppStore.getState().solveIkToTarget([0.2, -0.18, 0.14], { animate: false });
+    expect(res?.status).toBe('reached');
+    const s = useAppStore.getState();
+    const side = detectJ4AzimuthSide(s.components, s.joints, s.transmissions);
+    expect(side).toBe('back');
+    const gndDeg =
+      (computeJ4GroundPitchRad(s.components, s.joints, s.transmissions, undefined, side)! * 180) /
+      Math.PI;
+    expect(gndDeg).toBeCloseTo(0, 1);
+
+    // Turning off safe posture allows front branches again
+    useAppStore.getState().setSafePostureEnabled(false);
+    expect(useAppStore.getState().safePostureEnabled).toBe(false);
+  });
+
+  it('switches between S-Curve and Trapezoidal profiles and tracks live/min/max motor RPM', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    expect(useAppStore.getState().pickPlaceProfileType).toBe('scurve');
+    const pScurve = useAppStore.getState().generatePickPlacePath()!;
+    expect(pScurve.valid).toBe(true);
+
+    // Switch to Trapezoidal -> auto-regenerates faster plan
+    useAppStore.getState().setPickPlaceOptions({ profileType: 'trapezoidal' });
+    const pTrap = useAppStore.getState().pickPlacePlan!;
+    expect(pTrap.valid).toBe(true);
+    expect(pTrap.profileType).toBe('trapezoidal');
+    expect(pTrap.totalDurationSec).toBeLessThan(pScurve.totalDurationSec);
+
+    // Playing updates liveMotorRpm & motorRpmStats; stopping zeroes liveMotorRpm
+    useAppStore.getState().playPickPlacePath();
+    for (let i = 0; i < 15; i++) {
+      useAppStore.getState().stepPickPlacePlayback(0.05);
+    }
+    const midState = useAppStore.getState();
+    expect(
+      Math.max(
+        Math.abs(midState.liveMotorRpm.J1),
+        Math.abs(midState.liveMotorRpm.J2),
+        Math.abs(midState.liveMotorRpm.J3),
+      ),
+    ).toBeGreaterThan(0.1);
+    expect(midState.motorRpmStats.J2.peakAbsRpm).toBeGreaterThan(0.1);
+
+    useAppStore.getState().pausePickPlacePath();
+    expect(useAppStore.getState().liveMotorRpm.J2).toBe(0);
+
+    // FK simulation also tracks live/min/max RPM
+    useAppStore.getState().resetMotorRpmStats();
+    useAppStore.getState().setJointMotorVelocityRad('J1', (30 * 2 * Math.PI) / 60); // 30 RPM
+    useAppStore.getState().setJointRunning('J1', true);
+    useAppStore.getState().stepSimulation(0.05);
+    expect(useAppStore.getState().liveMotorRpm.J1).toBeCloseTo(30, 1);
+    expect(useAppStore.getState().motorRpmStats.J1.maxRpm).toBeCloseTo(30, 1);
+    useAppStore.getState().stopAllJoints();
+    expect(useAppStore.getState().liveMotorRpm.J1).toBe(0);
+  });
+
+  it('enforces per-motor RPM limits across Pick & Place auto-regeneration and FK velocity input', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    const pBase = useAppStore.getState().generatePickPlacePath()!;
+    expect(pBase.valid).toBe(true);
+
+    useAppStore.getState().setMotorMaxRpmLimit('J2', 80);
+    const pLimited = useAppStore.getState().pickPlacePlan!;
+    expect(pLimited.valid).toBe(true);
+    expect(pLimited.motorRpmStats.J2.peakAbsRpm).toBeLessThanOrEqual(80.5);
+    expect(pLimited.totalDurationSec).toBeGreaterThan(pBase.totalDurationSec);
+
+    // FK velocity input is clamped to ±motorMaxRpmLimits[id]
+    useAppStore.getState().setJointMotorVelocityRad('J2', (200 * 2 * Math.PI) / 60);
+    const clampedRpm = (useAppStore.getState().joints.J2.motorVelocityRadPerSec * 60) / (2 * Math.PI);
+    expect(clampedRpm).toBeCloseTo(80, 3);
   });
 });

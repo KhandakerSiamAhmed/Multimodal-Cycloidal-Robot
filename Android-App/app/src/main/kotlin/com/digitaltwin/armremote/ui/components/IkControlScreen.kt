@@ -21,11 +21,17 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Slider
+import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -35,6 +41,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.digitaltwin.armremote.protocol.IkBranch
@@ -67,6 +74,8 @@ import com.digitaltwin.armremote.ui.theme.TextPrimary
 import com.digitaltwin.armremote.ui.theme.TextSecondary
 import java.util.Locale
 
+private const val XY_RANGE_MM = 400f
+
 @Composable
 fun IkControlScreen(
     robotState: RobotStateSnapshot,
@@ -81,6 +90,7 @@ fun IkControlScreen(
 ) {
     val haptic = LocalHapticFeedback.current
     val target = robotState.ik.targetMm
+    val currentTarget by rememberUpdatedState(target)
     val status = robotState.ik.status
 
     Column(
@@ -183,6 +193,50 @@ fun IkControlScreen(
                 modifier = Modifier
                     .width(72.dp)
                     .height(220.dp),
+            )
+        }
+
+        HorizontalDivider(thickness = 1.dp, color = BorderHairline)
+
+        // XY Axis Sliders
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(4.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Text(
+                    text = "XY SLIDERS",
+                    fontSize = 11.sp,
+                    fontWeight = FontWeight.Medium,
+                    color = TextMuted,
+                    letterSpacing = 0.5.sp,
+                )
+                Text(
+                    text = "-400 … +400 mm",
+                    style = TabularReadoutSmall.copy(color = TextMuted),
+                )
+            }
+            AxisSliderRow(
+                axis = "X",
+                color = AxisX,
+                valueMm = target.x,
+                valueRange = -XY_RANGE_MM..XY_RANGE_MM,
+                onValueChange = { nextX -> onTargetChange(currentTarget.copy(x = nextX), false) },
+                onValueChangeFinished = { finalX -> onTargetChange(currentTarget.copy(x = finalX), true) },
+            )
+            AxisSliderRow(
+                axis = "Y",
+                color = AxisY,
+                valueMm = target.y,
+                valueRange = -XY_RANGE_MM..XY_RANGE_MM,
+                onValueChange = { nextY -> onTargetChange(currentTarget.copy(y = nextY), false) },
+                onValueChangeFinished = { finalY -> onTargetChange(currentTarget.copy(y = finalY), true) },
             )
         }
 
@@ -362,7 +416,7 @@ private fun XyJogPad(
 
     // Relative XY jog pad: dragging moves TCP smoothly from its current position
     // Display range maps [-400, 400] mm across the pad
-    val rangeMm = 400f
+    val rangeMm = XY_RANGE_MM
 
     Box(
         modifier = modifier
@@ -534,6 +588,65 @@ private fun ZElevationTrack(
             modifier = Modifier
                 .align(Alignment.BottomCenter)
                 .padding(bottom = 6.dp),
+        )
+    }
+}
+
+@Composable
+private fun AxisSliderRow(
+    axis: String,
+    color: Color,
+    valueMm: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    onValueChangeFinished: (Float) -> Unit,
+) {
+    val clampedValue = valueMm.coerceIn(valueRange.start, valueRange.endInclusive)
+    var isDragging by remember { mutableStateOf(false) }
+    var dragValue by remember { mutableFloatStateOf(clampedValue) }
+    val sliderValue = if (isDragging) dragValue else clampedValue
+    val shownValue = if (isDragging) dragValue else valueMm
+
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Text(
+            text = axis,
+            fontSize = 13.sp,
+            fontWeight = FontWeight.Bold,
+            color = color,
+            modifier = Modifier.width(20.dp),
+        )
+        Slider(
+            value = sliderValue,
+            onValueChange = { next ->
+                isDragging = true
+                dragValue = next
+                onValueChange(next)
+            },
+            onValueChangeFinished = {
+                val finalVal = dragValue
+                isDragging = false
+                onValueChangeFinished(finalVal)
+            },
+            valueRange = valueRange,
+            modifier = Modifier.weight(1f),
+            colors = SliderDefaults.colors(
+                thumbColor = color,
+                activeTrackColor = color,
+                inactiveTrackColor = BgRaised,
+            ),
+        )
+        Text(
+            text = String.format(Locale.US, "%+.1f", shownValue),
+            style = TabularReadoutMedium.copy(
+                color = TextPrimary,
+                textAlign = TextAlign.End,
+            ),
+            maxLines = 1,
+            modifier = Modifier.width(64.dp),
         )
     }
 }

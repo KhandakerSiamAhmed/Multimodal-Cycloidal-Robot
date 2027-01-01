@@ -1,7 +1,9 @@
 package com.digitaltwin.armremote.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,11 +26,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalHapticFeedback
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.digitaltwin.armremote.R
 import com.digitaltwin.armremote.transport.ConnectionState
 import com.digitaltwin.armremote.transport.TransportKind
 import com.digitaltwin.armremote.ui.theme.AccentBlue
@@ -105,6 +110,16 @@ fun TopControlBar(
                     modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
+                    Image(
+                        painter = painterResource(R.drawable.app_logo),
+                        contentDescription = "4-DOF Digital Twin logo",
+                        contentScale = ContentScale.Crop,
+                        modifier = Modifier
+                            .size(26.dp)
+                            .clip(RoundedCornerShape(4.dp))
+                            .border(1.dp, BorderStrong, RoundedCornerShape(4.dp)),
+                    )
+                    Spacer(Modifier.width(8.dp))
                     Box(
                         modifier = Modifier
                             .size(8.dp)

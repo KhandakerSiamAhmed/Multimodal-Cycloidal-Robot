@@ -37,6 +37,7 @@ export interface Analytical4DofOptions {
   pitchMode?: IkPitchMode;
   targetPitchRad?: number;
   positionToleranceM?: number;
+  enforceSafePosture?: boolean;
   model?: ITransmissionModel;
 }
 
@@ -457,6 +458,7 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
   const pitchMode: IkPitchMode = options?.pitchMode ?? 'auto';
   const targetPitchRad = options?.targetPitchRad ?? 0;
   const positionToleranceM = options?.positionToleranceM ?? DEFAULT_TOLERANCE_M;
+  const enforceSafePosture = options?.enforceSafePosture ?? false;
   const model = options?.model ?? defaultTransmissionModel;
 
   if (!placements[endEffector.componentId]) {
@@ -611,7 +613,19 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
     absBeta = Math.PI,
   ): Raw4DofCandidate => {
     const u1 = j1.limits == null ? unwrapNear(rawT1, curT1) : rawT1;
-    const u2 = j2.limits == null ? unwrapNear(rawT2, curT2) : rawT2;
+    let u2 = j2.limits == null ? unwrapNear(rawT2, curT2) : rawT2;
+    if (enforceSafePosture && azimuthSide === 'back' && j2.limits == null) {
+      // Swing J2 UP over the top (never downward through the J2 motor and ground plane)
+      if (zUpSign < 0 && Math.abs(curT2) < (70 * Math.PI) / 180 && u2 > (30 * Math.PI) / 180) {
+        u2 -= 2 * Math.PI;
+      } else if (
+        zUpSign > 0 &&
+        Math.abs(curT2) < (70 * Math.PI) / 180 &&
+        u2 < (-30 * Math.PI) / 180
+      ) {
+        u2 += 2 * Math.PI;
+      }
+    }
     const u3 = j3.limits == null ? unwrapNear(rawT3, curT3) : rawT3;
     const u4 = j4.limits == null ? unwrapNear(rawT4, curT4) : rawT4;
 
@@ -717,6 +731,11 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
     }
   }
 
+  const safeBackElbowSign: 1 | -1 = zUpSign < 0 ? -1 : 1;
+  const activeAzimuthSeeds = enforceSafePosture
+    ? azimuthSeeds.filter((az) => az.side === 'back')
+    : azimuthSeeds;
+
   // ---------------- Step B & C: Pitch selection + closed-form 3R solve ----------------
   const candidates: Raw4DofCandidate[] = [];
   const pushDedup = (cand: Raw4DofCandidate) => {
@@ -762,8 +781,25 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
           ? 2.5 *
             ((AUTO_ELBOW_PENALTY_START_RAD - elbowClear) / AUTO_ELBOW_PENALTY_START_RAD) ** 2
           : 0;
+      let posturePenalty = 0;
+      if (enforceSafePosture) {
+        const phiForearm = wrapPi(psi2 + s.t2 + s3 * s.t3);
+        const wristFold = Math.abs(wrapPi(phi - phiForearm));
+        const foldLimit = (95 * Math.PI) / 180;
+        if (wristFold > foldLimit) {
+          posturePenalty += 8.0 * (wristFold - foldLimit) ** 2;
+        }
+        const elev = planarPhiToElev(phi - link3BodyOffset, 'back', zUpSign);
+        if (elev > (20 * Math.PI) / 180) {
+          posturePenalty += 0.8 * (elev - (20 * Math.PI) / 180) ** 2;
+        } else if (elev < (-105 * Math.PI) / 180) {
+          posturePenalty += 0.8 * ((-105 * Math.PI) / 180 - elev) ** 2;
+        }
+      }
       const score =
-        weightedSmoothnessCost([u1, u2, u3, u4], [curT1, curT2, curT3, curT4]) + elbowPenalty;
+        weightedSmoothnessCost([u1, u2, u3, u4], [curT1, curT2, curT3, curT4]) +
+        elbowPenalty +
+        posturePenalty;
       if (
         !best ||
         (ok && !best.withinLimits) ||
@@ -775,21 +811,26 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
     return best;
   };
 
-  for (const az of azimuthSeeds) {
+  for (const az of activeAzimuthSeeds) {
     if (pitchMode === 'fixed') {
       const phiBody = elevToPlanarPhi(targetPitchRad, az.side, zUpSign);
       const phiLink3 = phiBody + link3BodyOffset;
       for (const s of solveWristDecoupled(az.t1, phiLink3)) {
+        if (enforceSafePosture && s.elbowSign !== safeBackElbowSign) continue;
         pushDedup(evaluateQuad(s.t1, s.t2, s.t3, s.t4, az.side, s.elbowSign, s.absBeta));
       }
       continue;
     }
 
-    // 'auto' mode: continuous link-3 seed avoids ±90° vertical side flips
+    // 'auto' mode: continuous link-3 seed avoids ±90° vertical side flips.
+    // When entering safe posture from front (e.g. Home), seed downward-outward on 'back'
+    // so the gripper clears J3 instead of curling back toward the elbow.
     const seedPhi =
-      Math.abs(wrapPi(az.t1 - curT1)) <= Math.PI / 2
-        ? curLink3Phi
-        : wrapPi(Math.PI - curLink3Phi);
+      enforceSafePosture && curPhiSide === 'front'
+        ? elevToPlanarPhi(-Math.PI / 4, 'back', zUpSign) + link3BodyOffset
+        : Math.abs(wrapPi(az.t1 - curT1)) <= Math.PI / 2
+          ? curLink3Phi
+          : wrapPi(Math.PI - curLink3Phi);
 
     const wLocal = w.clone().applyAxisAngle(a1, -az.t1);
     const q = p1.clone().add(wLocal).sub(p2);
@@ -800,6 +841,7 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
 
     if (R < 1e-6) {
       for (const s of solveWristDecoupled(az.t1, seedPhi)) {
+        if (enforceSafePosture && s.elbowSign !== safeBackElbowSign) continue;
         pushDedup(evaluateQuad(s.t1, s.t2, s.t3, s.t4, az.side, s.elbowSign, s.absBeta));
       }
       continue;
@@ -810,6 +852,7 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
     if (cMin > 1) {
       // Beyond outer 4-DOF reach: point wrist radially outward
       for (const s of solveWristDecoupled(az.t1, gamma)) {
+        if (enforceSafePosture && s.elbowSign !== safeBackElbowSign) continue;
         pushDedup(evaluateQuad(s.t1, s.t2, s.t3, s.t4, az.side, s.elbowSign, s.absBeta));
       }
       continue;
@@ -817,6 +860,7 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
     if (cMax < -1) {
       // Inside inner 4-DOF dead-zone: fold wrist radially inward
       for (const s of solveWristDecoupled(az.t1, gamma + Math.PI)) {
+        if (enforceSafePosture && s.elbowSign !== safeBackElbowSign) continue;
         pushDedup(evaluateQuad(s.t1, s.t2, s.t3, s.t4, az.side, s.elbowSign, s.absBeta));
       }
       continue;
@@ -839,7 +883,10 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
       ];
 
       let foundAnyWithinLimits = false;
-      for (const targetSign of [1, -1] as const) {
+      const elbowSigns: ReadonlyArray<1 | -1> = enforceSafePosture
+        ? [safeBackElbowSign]
+        : [1, -1];
+      for (const targetSign of elbowSigns) {
         let bestPhi = 0;
         let bestScore = Infinity;
         let bestWithinLimits = false;
@@ -913,6 +960,7 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
         }
 
         for (const s of solveWristDecoupled(az.t1, bestPhi)) {
+          if (enforceSafePosture && s.elbowSign !== safeBackElbowSign) continue;
           const cand = evaluateQuad(s.t1, s.t2, s.t3, s.t4, az.side, s.elbowSign, s.absBeta);
           pushDedup(cand);
           if (cand.withinLimits && cand.errM <= positionToleranceM) {

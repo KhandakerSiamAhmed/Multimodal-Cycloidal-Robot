@@ -8,6 +8,9 @@ import type {
   ComponentPlacement,
   JointWorldAxis,
   LocalTransform,
+  PickPlaceGizmoTarget,
+  PickPlacePhase,
+  PickPlaceTcpSample,
   TransformMode,
   TransformSpace,
   Vec3,
@@ -58,6 +61,42 @@ export interface IkVisualsParams {
   blocked?: boolean;
 }
 
+export interface PickPlaceCallbacks {
+  onPickDrag?: (worldPos: Vec3) => void;
+  onPickCommit?: (worldPos: Vec3) => void;
+  onPlaceDrag?: (worldPos: Vec3) => void;
+  onPlaceCommit?: (worldPos: Vec3) => void;
+}
+
+export interface PickPlaceVisualsParams {
+  visible: boolean;
+  pickWorld: Vec3;
+  placeWorld: Vec3;
+  pickApproachWorld?: Vec3 | null;
+  placeApproachWorld?: Vec3 | null;
+  gizmoTarget: PickPlaceGizmoTarget;
+  tcpPathSamples: PickPlaceTcpSample[];
+  currentTimeSec: number;
+  planValid: boolean | null;
+  blocked: boolean;
+}
+
+function getPhaseColorHex(phase: PickPlacePhase): number {
+  switch (phase) {
+    case 'approach_pick':
+    case 'retreat_place':
+      return 0x38bdf8;
+    case 'descend_pick':
+    case 'lift_pick':
+    case 'descend_place':
+      return 0x22c55e;
+    case 'transit':
+      return 0xf59e0b;
+    default:
+      return 0x94a3b8;
+  }
+}
+
 export class SceneManager {
   private readonly container: HTMLElement;
   private readonly renderer: THREE.WebGLRenderer;
@@ -79,6 +118,15 @@ export class SceneManager {
   private readonly ikTargetMarker: THREE.Group;
   private readonly ikTargetHaloMat: THREE.MeshBasicMaterial;
   private readonly ikErrorLine: THREE.Line;
+  private readonly pickPlaceOverlayGroup: THREE.Group;
+  private readonly pickMarker: THREE.Group;
+  private readonly placeMarker: THREE.Group;
+  private readonly pickDropLine: THREE.Line;
+  private readonly placeDropLine: THREE.Line;
+  private readonly pickApproachDot: THREE.Mesh;
+  private readonly placeApproachDot: THREE.Mesh;
+  private readonly pickPlacePathLine: THREE.Line;
+  private readonly pickPlaceProgressLine: THREE.Line;
   private loadedSceneRoot: THREE.Object3D | null = null;
   private readonly resizeObserver: ResizeObserver;
   private readonly raycaster = new THREE.Raycaster();
@@ -88,11 +136,12 @@ export class SceneManager {
   private isGizmoDragging = false;
   private attachedNodeId: string | null = null;
   private selectedNodeId: string | null = null;
-  private gizmoTargetKind: 'component' | 'ik' | null = null;
+  private gizmoTargetKind: 'component' | 'ik' | 'pick' | 'place' | null = null;
   private nodeMap = new Map<string, THREE.Object3D>();
   private onSelectCallback: ((id: string | null) => void) | null = null;
   private transformCallbacks: TransformCallbacks = {};
   private ikCallbacks: IkCallbacks = {};
+  private pickPlaceCallbacks: PickPlaceCallbacks = {};
   private originalEmissives = new Map<
     THREE.MeshStandardMaterial,
     { albedo: number; color: number; intensity: number }
@@ -161,6 +210,12 @@ export class SceneManager {
         if (this.gizmoTargetKind === 'ik') {
           const p = this.ikTargetMarker.position;
           this.ikCallbacks.onTargetCommit?.([p.x, p.y, p.z]);
+        } else if (this.gizmoTargetKind === 'pick') {
+          const p = this.pickMarker.position;
+          this.pickPlaceCallbacks.onPickCommit?.([p.x, p.y, p.z]);
+        } else if (this.gizmoTargetKind === 'place') {
+          const p = this.placeMarker.position;
+          this.pickPlaceCallbacks.onPlaceCommit?.([p.x, p.y, p.z]);
         } else if (this.attachedNodeId && this.transformControls.object) {
           this.transformCallbacks.onCommit?.(
             this.attachedNodeId,
@@ -175,6 +230,12 @@ export class SceneManager {
       if (this.gizmoTargetKind === 'ik') {
         const p = this.ikTargetMarker.position;
         this.ikCallbacks.onTargetDrag?.([p.x, p.y, p.z]);
+      } else if (this.gizmoTargetKind === 'pick') {
+        const p = this.pickMarker.position;
+        this.pickPlaceCallbacks.onPickDrag?.([p.x, p.y, p.z]);
+      } else if (this.gizmoTargetKind === 'place') {
+        const p = this.placeMarker.position;
+        this.pickPlaceCallbacks.onPlaceDrag?.([p.x, p.y, p.z]);
       } else if (this.attachedNodeId && this.transformControls.object) {
         this.transformCallbacks.onLive?.(
           this.attachedNodeId,
@@ -291,6 +352,102 @@ export class SceneManager {
 
     this.scene.add(this.ikOverlayGroup);
 
+    // Overlay group rendering Pick & Place markers, drop lines, approach corners, and smooth path curves
+    this.pickPlaceOverlayGroup = new THREE.Group();
+    this.pickPlaceOverlayGroup.name = 'PickPlaceOverlayGroup';
+    this.pickPlaceOverlayGroup.visible = false;
+
+    const makePointMarker = (name: string, colorHex: number): THREE.Group => {
+      const grp = new THREE.Group();
+      grp.name = name;
+      const mat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.94,
+      });
+      const sphere = new THREE.Mesh(new THREE.SphereGeometry(0.008, 18, 14), mat);
+      sphere.renderOrder = 1002;
+      grp.add(sphere);
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.65,
+      });
+      const ring = new THREE.Mesh(new THREE.TorusGeometry(0.017, 0.0016, 10, 32), ringMat);
+      ring.renderOrder = 1001;
+      grp.add(ring);
+      return grp;
+    };
+
+    this.pickMarker = makePointMarker('PickMarker', 0x22c55e);
+    this.placeMarker = makePointMarker('PlaceMarker', 0xf59e0b);
+    this.pickPlaceOverlayGroup.add(this.pickMarker);
+    this.pickPlaceOverlayGroup.add(this.placeMarker);
+
+    const makeDropLine = (colorHex: number): THREE.Line => {
+      const g = new THREE.BufferGeometry().setFromPoints([
+        new THREE.Vector3(),
+        new THREE.Vector3(),
+      ]);
+      const m = new THREE.LineBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: 0.45,
+      });
+      const line = new THREE.Line(g, m);
+      line.renderOrder = 997;
+      return line;
+    };
+
+    this.pickDropLine = makeDropLine(0x22c55e);
+    this.placeDropLine = makeDropLine(0xf59e0b);
+    this.pickPlaceOverlayGroup.add(this.pickDropLine);
+    this.pickPlaceOverlayGroup.add(this.placeDropLine);
+
+    const makeCornerDot = (colorHex: number): THREE.Mesh => {
+      const m = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        depthTest: false,
+        transparent: true,
+        opacity: 0.78,
+      });
+      const mesh = new THREE.Mesh(new THREE.SphereGeometry(0.0038, 12, 10), m);
+      mesh.renderOrder = 999;
+      mesh.visible = false;
+      return mesh;
+    };
+
+    this.pickApproachDot = makeCornerDot(0x22c55e);
+    this.placeApproachDot = makeCornerDot(0xf59e0b);
+    this.pickPlaceOverlayGroup.add(this.pickApproachDot);
+    this.pickPlaceOverlayGroup.add(this.placeApproachDot);
+
+    const pathLineMat = new THREE.LineBasicMaterial({
+      vertexColors: true,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.85,
+    });
+    this.pickPlacePathLine = new THREE.Line(new THREE.BufferGeometry(), pathLineMat);
+    this.pickPlacePathLine.renderOrder = 998;
+    this.pickPlacePathLine.visible = false;
+    this.pickPlaceOverlayGroup.add(this.pickPlacePathLine);
+
+    const progressMat = new THREE.LineBasicMaterial({
+      color: 0xe0f2fe,
+      depthTest: false,
+      transparent: true,
+      opacity: 0.98,
+    });
+    this.pickPlaceProgressLine = new THREE.Line(new THREE.BufferGeometry(), progressMat);
+    this.pickPlaceProgressLine.renderOrder = 1000;
+    this.pickPlaceProgressLine.visible = false;
+    this.pickPlaceOverlayGroup.add(this.pickPlaceProgressLine);
+
+    this.scene.add(this.pickPlaceOverlayGroup);
+
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
 
@@ -310,6 +467,152 @@ export class SceneManager {
 
   setIkCallbacks(callbacks: IkCallbacks): void {
     this.ikCallbacks = callbacks;
+  }
+
+  setPickPlaceCallbacks(callbacks: PickPlaceCallbacks): void {
+    this.pickPlaceCallbacks = callbacks;
+  }
+
+  setPickPlaceVisuals(params: PickPlaceVisualsParams): void {
+    const {
+      visible,
+      pickWorld,
+      placeWorld,
+      pickApproachWorld,
+      placeApproachWorld,
+      gizmoTarget,
+      tcpPathSamples,
+      currentTimeSec,
+      blocked,
+    } = params;
+
+    this.pickPlaceOverlayGroup.visible = visible;
+
+    if (visible) {
+      if (!(this.isGizmoDragging && this.gizmoTargetKind === 'pick')) {
+        this.pickMarker.position.set(pickWorld[0], pickWorld[1], pickWorld[2]);
+      }
+      if (!(this.isGizmoDragging && this.gizmoTargetKind === 'place')) {
+        this.placeMarker.position.set(placeWorld[0], placeWorld[1], placeWorld[2]);
+      }
+
+      const pPos = this.pickMarker.position;
+      const pickDropAttr = this.pickDropLine.geometry.getAttribute(
+        'position',
+      ) as THREE.BufferAttribute;
+      pickDropAttr.setXYZ(0, pPos.x, pPos.y, 0);
+      pickDropAttr.setXYZ(1, pPos.x, pPos.y, pPos.z);
+      pickDropAttr.needsUpdate = true;
+      this.pickDropLine.geometry.computeBoundingSphere();
+
+      const lPos = this.placeMarker.position;
+      const placeDropAttr = this.placeDropLine.geometry.getAttribute(
+        'position',
+      ) as THREE.BufferAttribute;
+      placeDropAttr.setXYZ(0, lPos.x, lPos.y, 0);
+      placeDropAttr.setXYZ(1, lPos.x, lPos.y, lPos.z);
+      placeDropAttr.needsUpdate = true;
+      this.placeDropLine.geometry.computeBoundingSphere();
+
+      if (pickApproachWorld) {
+        this.pickApproachDot.visible = true;
+        this.pickApproachDot.position.set(
+          pickApproachWorld[0],
+          pickApproachWorld[1],
+          pickApproachWorld[2],
+        );
+      } else {
+        this.pickApproachDot.visible = false;
+      }
+
+      if (placeApproachWorld) {
+        this.placeApproachDot.visible = true;
+        this.placeApproachDot.position.set(
+          placeApproachWorld[0],
+          placeApproachWorld[1],
+          placeApproachWorld[2],
+        );
+      } else {
+        this.placeApproachDot.visible = false;
+      }
+
+      // Rebuild full vertex-colored path line
+      if (tcpPathSamples.length >= 2) {
+        const positions = new Float32Array(tcpPathSamples.length * 3);
+        const colors = new Float32Array(tcpPathSamples.length * 3);
+        const tmpColor = new THREE.Color();
+        for (let i = 0; i < tcpPathSamples.length; i++) {
+          const s = tcpPathSamples[i];
+          positions[i * 3] = s.position[0];
+          positions[i * 3 + 1] = s.position[1];
+          positions[i * 3 + 2] = s.position[2];
+          tmpColor.setHex(blocked ? 0xef4444 : getPhaseColorHex(s.phase));
+          colors[i * 3] = tmpColor.r;
+          colors[i * 3 + 1] = tmpColor.g;
+          colors[i * 3 + 2] = tmpColor.b;
+        }
+        const prevGeom = this.pickPlacePathLine.geometry;
+        const nextGeom = new THREE.BufferGeometry();
+        nextGeom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+        nextGeom.setAttribute('color', new THREE.BufferAttribute(colors, 3));
+        this.pickPlacePathLine.geometry = nextGeom;
+        prevGeom.dispose();
+        this.pickPlacePathLine.visible = true;
+
+        // Rebuild elapsed progress highlight up to currentTimeSec
+        const progPoints: number[] = [];
+        for (let i = 0; i < tcpPathSamples.length; i++) {
+          const s = tcpPathSamples[i];
+          if (s.timeSec <= currentTimeSec + 1e-6) {
+            progPoints.push(s.position[0], s.position[1], s.position[2]);
+          } else {
+            break;
+          }
+        }
+        if (progPoints.length >= 6) {
+          const prevProg = this.pickPlaceProgressLine.geometry;
+          const nextProg = new THREE.BufferGeometry();
+          nextProg.setAttribute(
+            'position',
+            new THREE.BufferAttribute(new Float32Array(progPoints), 3),
+          );
+          this.pickPlaceProgressLine.geometry = nextProg;
+          prevProg.dispose();
+          this.pickPlaceProgressLine.visible = true;
+        } else {
+          this.pickPlaceProgressLine.visible = false;
+        }
+      } else {
+        this.pickPlacePathLine.visible = false;
+        this.pickPlaceProgressLine.visible = false;
+      }
+    } else {
+      this.pickPlacePathLine.visible = false;
+      this.pickPlaceProgressLine.visible = false;
+      this.pickApproachDot.visible = false;
+      this.placeApproachDot.visible = false;
+    }
+
+    if (visible && gizmoTarget === 'pick') {
+      this.transformControls.setMode('translate');
+      this.transformControls.setSpace('world');
+      if (this.transformControls.object !== this.pickMarker) {
+        this.transformControls.attach(this.pickMarker);
+      }
+      this.gizmoTargetKind = 'pick';
+      this.attachedNodeId = null;
+    } else if (visible && gizmoTarget === 'place') {
+      this.transformControls.setMode('translate');
+      this.transformControls.setSpace('world');
+      if (this.transformControls.object !== this.placeMarker) {
+        this.transformControls.attach(this.placeMarker);
+      }
+      this.gizmoTargetKind = 'place';
+      this.attachedNodeId = null;
+    } else if (this.gizmoTargetKind === 'pick' || this.gizmoTargetKind === 'place') {
+      this.transformControls.detach();
+      this.gizmoTargetKind = null;
+    }
   }
 
   setIkVisuals(params: IkVisualsParams): void {
@@ -377,7 +680,11 @@ export class SceneManager {
     selectedId: string | null,
     canEdit: boolean,
   ): void {
-    if (this.gizmoTargetKind === 'ik') {
+    if (
+      this.gizmoTargetKind === 'ik' ||
+      this.gizmoTargetKind === 'pick' ||
+      this.gizmoTargetKind === 'place'
+    ) {
       return;
     }
     if (mode === 'select' || !selectedId || !canEdit) {
@@ -884,6 +1191,13 @@ export class SceneManager {
     this.transformControls.dispose();
     this.clearJointAxes();
     this.ikOverlayGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
+        obj.geometry?.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) m?.dispose();
+      }
+    });
+    this.pickPlaceOverlayGroup.traverse((obj) => {
       if (obj instanceof THREE.Mesh || obj instanceof THREE.Line || obj instanceof THREE.LineSegments) {
         obj.geometry?.dispose();
         const mats = Array.isArray(obj.material) ? obj.material : [obj.material];

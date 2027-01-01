@@ -20,7 +20,13 @@ import {
   computeForwardKinematics,
   isJointConfigured,
 } from './KinematicsEngine';
-import { solveJ4ForGroundPitch, wrapPi } from './J4OrientationLock';
+import {
+  computeJ4GroundPitchRad,
+  detectJ4AzimuthSide,
+  extractJ4OrientationFrame,
+  solveJ4ForGroundPitch,
+  wrapPi,
+} from './J4OrientationLock';
 import {
   defaultTransmissionModel,
   type ITransmissionModel,
@@ -99,6 +105,7 @@ export interface SmoothIkPlanParams {
   isLiveDrag: boolean;
   j4LockEnabled?: boolean;
   j4LockedAngleDeg?: number;
+  enforceSafePosture?: boolean;
   positionToleranceM?: number;
   model?: ITransmissionModel;
 }
@@ -498,6 +505,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
     isLiveDrag,
     j4LockEnabled = false,
     j4LockedAngleDeg = 0,
+    enforceSafePosture = false,
     positionToleranceM = DEFAULT_TOLERANCE_M,
     model = defaultTransmissionModel,
   } = params;
@@ -609,6 +617,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
           pitchMode,
           targetPitchRad: stepPitchRad,
           positionToleranceM,
+          enforceSafePosture,
           model,
         },
       });
@@ -746,9 +755,23 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
   }
 
   // ---------------- Phase A: Smooth Subdivided Cartesian Path ----------------
+  const startSide: 'front' | 'back' = detectJ4AzimuthSide(
+    placements,
+    joints,
+    transmissions,
+    model,
+  );
   const startPitchRad =
     useAnalytical4 && pitchMode === 'fixed'
-      ? (computeCurrentToolPitchRad(placements, joints, transmissions, endEffector, undefined, model) ??
+      ? (computeJ4GroundPitchRad(placements, joints, transmissions, model, startSide) ??
+          computeCurrentToolPitchRad(
+            placements,
+            joints,
+            transmissions,
+            endEffector,
+            undefined,
+            model,
+          ) ??
           targetPitchRad)
       : targetPitchRad;
   const totalDistM = dist3(startTcp, targetPositionWorld);
@@ -764,7 +787,9 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
   let failureClamped: JointId[] = [];
   let failureBranches: AnalyticalIkBranch[] | undefined;
 
-  if (activeJointIds.length >= 3) {
+  const skipCartesianForPostureEntry = enforceSafePosture && useAnalytical4 && startSide === 'front';
+
+  if (activeJointIds.length >= 3 && !skipCartesianForPostureEntry) {
     const numSteps = Math.max(
       1,
       Math.min(
@@ -875,7 +900,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
         },
       };
     }
-  } else {
+  } else if (activeJointIds.length < 3) {
     // 2-DOF (rev_A) / 1-DOF path check
     const res = solveSingleStep(
       joints,
@@ -1002,6 +1027,9 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
 
     // Filter to non-singular (or singularity-escaping) destinations
     const validDestinations = candidateList.filter((cand) => {
+      if (enforceSafePosture && useAnalytical4 && cand.branchKey && !cand.branchKey.startsWith('back:')) {
+        return false;
+      }
       const candJoints = buildJointsWithMotors(joints, cand.motorAngles);
       const candSing = assess(candJoints);
       return !candSing.isSingular || isEscapingSingularity(startSing, candSing);
@@ -1016,13 +1044,30 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
       return dA - dB;
     });
 
+    const orientFrame =
+      enforceSafePosture && useAnalytical4
+        ? extractJ4OrientationFrame(placements, joints, transmissions, model)
+        : null;
     for (const cand of validDestinations) {
+      const jointDeltaMap: Partial<Record<JointId, number>> = {};
       let maxDelta = 0;
       for (const jid of activeJointIds) {
-        maxDelta = Math.max(
-          maxDelta,
-          Math.abs(jointDelta(cand.outAngles[jid] ?? 0, startOut[jid] ?? 0, joints[jid])),
-        );
+        const joint = joints[jid];
+        let d = jointDelta(cand.outAngles[jid] ?? 0, startOut[jid] ?? 0, joint);
+        // When entering safe posture over the top, never swing J2 through the downward hemisphere
+        if (enforceSafePosture && useAnalytical4 && jid === 'J2' && joint.limits == null && orientFrame) {
+          const qStart = startOut.J2 ?? 0;
+          const qMid = wrapPi(qStart + 0.5 * d);
+          const dipsDown =
+            orientFrame.zUpSign < 0
+              ? qMid > (20 * Math.PI) / 180 && qMid < (160 * Math.PI) / 180
+              : qMid < (-20 * Math.PI) / 180 && qMid > (-160 * Math.PI) / 180;
+          if (dipsDown) {
+            d = d > 0 ? d - 2 * Math.PI : d + 2 * Math.PI;
+          }
+        }
+        jointDeltaMap[jid] = d;
+        maxDelta = Math.max(maxDelta, Math.abs(d));
       }
       const numWp = Math.max(
         2,
@@ -1030,6 +1075,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
       );
 
       let prevSing = startSing;
+      let prevLockedJ4Motor = joints.J4?.motorAngleRad;
       let minSigmaAlongArc = startSing.minSigmaMPerRad;
       let arcOk = true;
       const motorWaypoints: Array<Partial<Record<JointId, number>>> = [];
@@ -1045,8 +1091,8 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
             break;
           }
           const qStart = startOut[jid] ?? 0;
-          const qGoal = cand.outAngles[jid] ?? qStart;
-          const qInterp = qStart + jointDelta(qGoal, qStart, joint) * s;
+          const d = jointDeltaMap[jid] ?? 0;
+          const qInterp = qStart + d * s;
           if (!isWithinJointLimits(qInterp, joint)) {
             arcOk = false;
             break;
@@ -1061,21 +1107,45 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
 
         let stepJoints = buildJointsWithMotors(joints, stepMotors);
         if (j4LockEnabled && activeJointIds.includes('J4')) {
+          // Unwrap from the previous waypoint's locked J4 angle to prevent ±360° wrap jumps
+          if (prevLockedJ4Motor !== undefined) {
+            stepJoints = buildJointsWithMotors(stepJoints, { J4: prevLockedJ4Motor });
+          }
+          const candSide: 'front' | 'back' = cand.branchKey?.startsWith('back:')
+            ? 'back'
+            : 'front';
           const lockSol = solveJ4ForGroundPitch(
             placements,
             stepJoints,
             transmissions,
             (j4LockedAngleDeg * Math.PI) / 180,
             model,
+            candSide,
           );
           if (lockSol) {
             stepMotors.J4 = lockSol.motorAngleRad;
+            prevLockedJ4Motor = lockSol.motorAngleRad;
             stepJoints = buildJointsWithMotors(stepJoints, { J4: lockSol.motorAngleRad });
           }
         }
 
+        if (enforceSafePosture && useAnalytical4) {
+          const wpFk = computeForwardKinematics(placements, stepJoints, transmissions, model);
+          const ax3 = wpFk.jointWorldAxes.find((a) => a.jointId === 'J3');
+          if (ax3 && ax3.originWorld[2] < 0.03) {
+            arcOk = false;
+            break;
+          }
+        }
+
         const wpSing = assess(stepJoints);
-        if (wpSing.isSingular && !isEscapingSingularity(prevSing, wpSing)) {
+        // A pure joint-space overhead transition from 'front' -> 'back' has finite, smooth
+        // joint velocities even when the TCP briefly crosses r = 0 high above the base.
+        const allowOverheadBasePass =
+          skipCartesianForPostureEntry &&
+          wpSing.kind === 'base_axis' &&
+          k < numWp;
+        if (wpSing.isSingular && !allowOverheadBasePass && !isEscapingSingularity(prevSing, wpSing)) {
           arcOk = false;
           break;
         }

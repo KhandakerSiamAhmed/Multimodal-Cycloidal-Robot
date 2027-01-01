@@ -251,4 +251,80 @@ export interface IkSolveResult {
   pathType?: 'cartesian' | 'joint_space' | 'direct';
 }
 
-export type MotionPanelTab = 'fk' | 'ik';
+export type MotionPanelTab = 'fk' | 'ik' | 'path';
+
+// Pick & Place Smooth Trajectory Types (pure solver types — AppConfiguration schemaVersion 1 unchanged)
+export type PickPlacePhase =
+  | 'approach_pick'
+  | 'descend_pick'
+  | 'pick_dwell'
+  | 'lift_pick'
+  | 'transit'
+  | 'descend_place'
+  | 'place_dwell'
+  | 'retreat_place';
+
+export type PickPlaceGizmoTarget = 'none' | 'pick' | 'place';
+
+export type MotionProfileType = 'scurve' | 'trapezoidal';
+
+export type MotorRpmLimits = Record<JointId, number>;
+
+export interface MotorRpmStats {
+  minRpm: number; // minimum signed motor RPM across trajectory/session
+  maxRpm: number; // maximum signed motor RPM across trajectory/session
+  peakAbsRpm: number; // maximum |RPM|
+}
+
+export interface PickPlaceMotionLimits {
+  maxOutputSpeedRadPerSec: number;
+  maxOutputAccelRadPerSec2: number;
+  maxOutputJerkRadPerSec3: number;
+}
+
+export interface PickPlacePhaseSegment {
+  phase: PickPlacePhase;
+  label: string;
+  startTimeSec: number;
+  endTimeSec: number;
+  durationSec: number;
+  isDwell: boolean;
+  pathType: 'cartesian' | 'joint_space' | 'dwell';
+  profileType: MotionProfileType;
+  accelFraction?: number;
+  motorWaypoints: Array<Partial<Record<JointId, number>>>;
+  cumulativeArc: number[];
+  totalArcRad: number;
+  maxJointDeltaRad: number;
+  jointSlopes?: Partial<Record<JointId, number[]>>;
+}
+
+export interface PickPlaceTcpSample {
+  timeSec: number;
+  position: Vec3;
+  phase: PickPlacePhase;
+}
+
+export interface PickPlacePlan {
+  valid: boolean;
+  blocked: boolean;
+  failedPhase: PickPlacePhase | null;
+  warning: string | null;
+  message: string;
+  profileType: MotionProfileType;
+  activeJointIds: JointId[];
+  pickWorld: Vec3;
+  placeWorld: Vec3;
+  pickApproachWorld: Vec3;
+  placeApproachWorld: Vec3;
+  startMotorAnglesRad: Partial<Record<JointId, number>>;
+  segments: PickPlacePhaseSegment[];
+  totalDurationSec: number;
+  totalTcpDistanceM: number;
+  peakOutputSpeedRadPerSec: number;
+  peakOutputAccelRadPerSec2: number;
+  peakOutputJerkRadPerSec3: number;
+  motorRpmStats: Record<JointId, MotorRpmStats>;
+  tcpPathSamples: PickPlaceTcpSample[];
+  minSigmaMPerRad: number;
+}

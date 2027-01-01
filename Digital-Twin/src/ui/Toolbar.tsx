@@ -135,6 +135,13 @@ export function Toolbar({
     <header className="toolbar">
       <div className="toolbar-left">
         <div className="toolbar-brand">
+          <img
+            src="/logo.png"
+            alt="4-DOF Digital Twin logo"
+            className="toolbar-logo"
+            width={22}
+            height={22}
+          />
           <span className="toolbar-title">4-DOF Digital Twin</span>
           <span className="toolbar-divider" aria-hidden="true" />
           <span className="toolbar-meta" title={statusText}>

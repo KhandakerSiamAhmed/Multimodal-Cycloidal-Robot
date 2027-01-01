@@ -211,6 +211,38 @@ export function extractJ4OrientationFrame(
 }
 
 /**
+ * Detects whether the arm is currently configured in the `'front'` or `'back'`
+ * azimuth half-plane relative to the J1-unrotated pitch-plane basis `e1`.
+ * Returns `'front'` when J1–J4 are unconfigured or at CAD Home `(0, 0, 0, 0)`.
+ */
+export function detectJ4AzimuthSide(
+  placements: Record<string, ComponentPlacement>,
+  joints: Record<JointId, JointDef>,
+  transmissions: Record<string, TransmissionDef>,
+  model: ITransmissionModel = defaultTransmissionModel,
+): 'front' | 'back' {
+  const frame = extractJ4OrientationFrame(placements, joints, transmissions, model);
+  if (!frame) return 'front';
+  const fk = computeForwardKinematics(placements, joints, transmissions, model);
+  const ax1 = fk.jointWorldAxes.find((a) => a.jointId === 'J1');
+  const ax2 = fk.jointWorldAxes.find((a) => a.jointId === 'J2');
+  const ax3 = fk.jointWorldAxes.find((a) => a.jointId === 'J3');
+  const ax4 = fk.jointWorldAxes.find((a) => a.jointId === 'J4');
+  if (!ax1 || !ax2) return 'front';
+  const p2 = vec3ToThree(ax2.originWorld);
+  const pDistal = ax4
+    ? vec3ToThree(ax4.originWorld)
+    : ax3
+      ? vec3ToThree(ax3.originWorld)
+      : p2;
+  const v = pDistal.sub(p2);
+  if (v.lengthSq() < 1e-8) return 'front';
+  const t1 = fk.jointStates.J1.outputAngleRad;
+  v.applyAxisAngle(frame.a1, -t1);
+  return v.dot(frame.e1) < -1e-4 ? 'back' : 'front';
+}
+
+/**
  * Computes the live J4 body elevation relative to the ground plane:
  *   0°   = parallel to ground (horizontal outward)
  *  -90°  = perpendicular straight down (-Z)
@@ -222,6 +254,7 @@ export function computeJ4GroundPitchRad(
   joints: Record<JointId, JointDef>,
   transmissions: Record<string, TransmissionDef>,
   model: ITransmissionModel = defaultTransmissionModel,
+  side: 'front' | 'back' = 'front',
 ): number | null {
   const frame = extractJ4OrientationFrame(placements, joints, transmissions, model);
   if (!frame) return null;
@@ -230,7 +263,7 @@ export function computeJ4GroundPitchRad(
   const t3 = fk.jointStates.J3.outputAngleRad;
   const t4 = fk.jointStates.J4.outputAngleRad;
   const phiBody = wrapPi(frame.psiBody + t2 + frame.s3 * t3 + frame.s4 * t4);
-  return wrapPi(frame.zUpSign * phiBody);
+  return planarPhiToElev(phiBody, side, frame.zUpSign);
 }
 
 /**
@@ -243,6 +276,7 @@ export function solveJ4ForGroundPitch(
   transmissions: Record<string, TransmissionDef>,
   targetAngleRad: number,
   model: ITransmissionModel = defaultTransmissionModel,
+  side: 'front' | 'back' = 'front',
 ): J4LockSolution | null {
   const frame = extractJ4OrientationFrame(placements, joints, transmissions, model);
   if (!frame) return null;
@@ -256,7 +290,7 @@ export function solveJ4ForGroundPitch(
   const t3 = fk.jointStates.J3.outputAngleRad;
   const curT4 = fk.jointStates.J4.outputAngleRad;
 
-  const phiTarget = elevToPlanarPhi(targetAngleRad, 'front', frame.zUpSign);
+  const phiTarget = elevToPlanarPhi(targetAngleRad, side, frame.zUpSign);
   const rawT4 = frame.s4 * (phiTarget - frame.psiBody - t2 - frame.s3 * t3);
 
   let outputAngleRad: number;
@@ -298,7 +332,7 @@ export function solveJ4ForGroundPitch(
   });
 
   const achievedPhi = wrapPi(frame.psiBody + t2 + frame.s3 * t3 + frame.s4 * outputAngleRad);
-  const achievedGroundPitchRad = wrapPi(frame.zUpSign * achievedPhi);
+  const achievedGroundPitchRad = planarPhiToElev(achievedPhi, side, frame.zUpSign);
 
   return {
     motorAngleRad,

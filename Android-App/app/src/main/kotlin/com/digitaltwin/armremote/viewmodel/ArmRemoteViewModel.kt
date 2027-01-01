@@ -1,7 +1,9 @@
 package com.digitaltwin.armremote.viewmodel
 
+import android.content.Context
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import com.digitaltwin.armremote.BuildConfig
 import com.digitaltwin.armremote.protocol.IkBranch
 import com.digitaltwin.armremote.protocol.JointId
 import com.digitaltwin.armremote.protocol.PitchMode
@@ -13,6 +15,9 @@ import com.digitaltwin.armremote.transport.ConnectionState
 import com.digitaltwin.armremote.transport.RobotTransport
 import com.digitaltwin.armremote.transport.ScannedBluetoothDevice
 import com.digitaltwin.armremote.transport.TransportKind
+import com.digitaltwin.armremote.update.AppUpdateManager
+import com.digitaltwin.armremote.update.CheckReleaseResult
+import com.digitaltwin.armremote.update.UpdateStatus
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -20,6 +25,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import java.io.IOException
 
 enum class ControlMode {
     FK,
@@ -41,11 +47,16 @@ data class ArmRemoteUiState(
     val bleDevices: List<ScannedBluetoothDevice> = emptyList(),
     val pairedBtDevices: List<ScannedBluetoothDevice> = emptyList(),
     val lastBtAddress: String? = null,
+    val updateStatus: UpdateStatus = UpdateStatus.Idle,
+    val updateBannerDismissed: Boolean = false,
 )
 
 class ArmRemoteViewModel : ViewModel() {
     private val _uiState = MutableStateFlow(ArmRemoteUiState())
     val uiState: StateFlow<ArmRemoteUiState> = _uiState.asStateFlow()
+
+    private val updateManager = AppUpdateManager()
+    private var updateJob: Job? = null
 
     private var transport: RobotTransport? = null
     private var transportJobs: List<Job> = emptyList()
@@ -158,6 +169,100 @@ class ArmRemoteViewModel : ViewModel() {
 
     fun setError(message: String?) {
         _uiState.update { it.copy(errorMessage = message) }
+    }
+
+    fun checkForUpdates(silent: Boolean = false) {
+        val current = _uiState.value.updateStatus
+        if (current is UpdateStatus.Checking || current is UpdateStatus.Downloading || current is UpdateStatus.Verifying) {
+            return
+        }
+        updateJob?.cancel()
+        if (!silent) {
+            _uiState.update { it.copy(updateStatus = UpdateStatus.Checking) }
+        }
+        updateJob = viewModelScope.launch {
+            when (
+                val result = updateManager.checkLatestRelease(
+                    repo = BuildConfig.UPDATE_REPO,
+                    currentVersionCode = BuildConfig.VERSION_CODE,
+                    currentVersionName = BuildConfig.VERSION_NAME,
+                )
+            ) {
+                is CheckReleaseResult.UpdateAvailable -> {
+                    _uiState.update {
+                        it.copy(
+                            updateStatus = UpdateStatus.Available(result.release),
+                            updateBannerDismissed = false,
+                        )
+                    }
+                }
+                CheckReleaseResult.UpToDate -> {
+                    _uiState.update {
+                        it.copy(
+                            updateStatus = if (silent) UpdateStatus.Idle else UpdateStatus.UpToDate(System.currentTimeMillis()),
+                        )
+                    }
+                }
+                is CheckReleaseResult.Failure -> {
+                    _uiState.update {
+                        it.copy(
+                            updateStatus = if (silent) UpdateStatus.Idle else UpdateStatus.Error(result.message),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    fun downloadUpdate(appContext: Context) {
+        val release = when (val st = _uiState.value.updateStatus) {
+            is UpdateStatus.Available -> st.release
+            is UpdateStatus.Error -> return
+            else -> return
+        }
+        updateJob?.cancel()
+        _uiState.update {
+            it.copy(
+                updateStatus = UpdateStatus.Downloading(release, 0),
+                updateBannerDismissed = false,
+            )
+        }
+        updateJob = viewModelScope.launch {
+            try {
+                val apkFile = updateManager.downloadAndVerifyApk(
+                    context = appContext.applicationContext,
+                    release = release,
+                    onProgress = { pct ->
+                        _uiState.update {
+                            it.copy(updateStatus = UpdateStatus.Downloading(release, pct))
+                        }
+                    },
+                    onVerifying = {
+                        _uiState.update {
+                            it.copy(updateStatus = UpdateStatus.Verifying(release))
+                        }
+                    },
+                )
+                _uiState.update {
+                    it.copy(
+                        updateStatus = UpdateStatus.ReadyToInstall(release, apkFile.absolutePath),
+                        updateBannerDismissed = false,
+                    )
+                }
+            } catch (e: SecurityException) {
+                _uiState.update {
+                    it.copy(updateStatus = UpdateStatus.Error(e.message ?: "Checksum verification failed"))
+                }
+            } catch (e: IOException) {
+                _uiState.update {
+                    it.copy(updateStatus = UpdateStatus.Error(e.message ?: "Download failed"))
+                }
+            }
+        }
+    }
+
+    fun dismissUpdateBanner() {
+        _uiState.update { it.copy(updateBannerDismissed = true) }
     }
 
     fun setJointAngleDeg(joint: JointId, rawDeg: Float, immediate: Boolean = false) {

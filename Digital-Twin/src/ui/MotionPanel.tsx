@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import {
   computeJ4GroundPitchRad,
+  detectJ4AzimuthSide,
   extractJ4OrientationFrame,
 } from '../core/kinematics/J4OrientationLock';
 import { computeJointOutput, JOINT_ORDER } from '../core/kinematics/KinematicsEngine';
@@ -21,6 +22,7 @@ import {
   IconUnlock,
 } from './Icons';
 import { IkControlView } from './IkControlView';
+import { PickPlaceView } from './PickPlaceView';
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -34,10 +36,14 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
   const joints = useAppStore((s) => s.joints);
   const transmissions = useAppStore((s) => s.transmissions);
   const runningJoints = useAppStore((s) => s.runningJoints);
+  const pickPlacePlaying = useAppStore((s) => s.pickPlacePlaying);
   const jointWarnings = useAppStore((s) => s.jointWarnings);
+  const liveMotorRpm = useAppStore((s) => s.liveMotorRpm);
+  const motorRpmStats = useAppStore((s) => s.motorRpmStats);
   const motionTab = useAppStore((s) => s.motionTab);
   const j4OrientationLockEnabled = useAppStore((s) => s.j4OrientationLockEnabled);
   const j4LockedAngleDeg = useAppStore((s) => s.j4LockedAngleDeg);
+  const safePostureEnabled = useAppStore((s) => s.safePostureEnabled);
 
   const setMotionTab = useAppStore((s) => s.setMotionTab);
   const setEditingJointId = useAppStore((s) => s.setEditingJointId);
@@ -49,6 +55,7 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
   const homeAllJoints = useAppStore((s) => s.homeAllJoints);
   const resetRevADefaultJoints = useAppStore((s) => s.resetRevADefaultJoints);
   const setJ4OrientationLock = useAppStore((s) => s.setJ4OrientationLock);
+  const setSafePostureEnabled = useAppStore((s) => s.setSafePostureEnabled);
 
   const hasJ4Frame = useMemo(
     () => extractJ4OrientationFrame(components, joints, transmissions) !== null,
@@ -57,7 +64,8 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
 
   const liveJ4GroundDeg = useMemo(() => {
     if (!hasJ4Frame) return null;
-    const rad = computeJ4GroundPitchRad(components, joints, transmissions);
+    const side = detectJ4AzimuthSide(components, joints, transmissions);
+    const rad = computeJ4GroundPitchRad(components, joints, transmissions, undefined, side);
     return rad !== null ? rad * RAD_TO_DEG : null;
   }, [hasJ4Frame, components, joints, transmissions]);
 
@@ -84,7 +92,7 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
     setJ4OrientationLock(true, parsed);
   };
 
-  const anyRunning = JOINT_ORDER.some((id) => runningJoints[id]);
+  const anyRunning = JOINT_ORDER.some((id) => runningJoints[id]) || pickPlacePlaying;
 
   return (
     <section className="motion-panel" aria-label="Motion Control Panel">
@@ -109,11 +117,31 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
             >
               Inverse Kinematics (IK)
             </button>
+            <button
+              type="button"
+              role="tab"
+              aria-selected={motionTab === 'path'}
+              className={motionTab === 'path' ? 'active' : ''}
+              onClick={() => setMotionTab('path')}
+            >
+              Pick &amp; Place
+            </button>
           </div>
         </div>
 
         {hasJ4Frame && (
-          <div className="motion-j4-lock" role="group" aria-label="J4 ground angle lock">
+          <div className="motion-j4-lock" role="group" aria-label="Posture and J4 ground angle lock">
+            <button
+              type="button"
+              className={`j4-lock-toggle btn-xs btn-icon-label${
+                safePostureEnabled ? ' active' : ''
+              }`}
+              onClick={() => setSafePostureEnabled(!safePostureEnabled)}
+              aria-pressed={safePostureEnabled}
+              title="Keep J3 elbow upside and J2 motor facing back so the gripper clears J3 and J3 clears the J2 motor"
+            >
+              <span>J3 Up · J2 Back</span>
+            </button>
             <button
               type="button"
               className={`j4-lock-toggle btn-xs btn-icon-label${
@@ -232,6 +260,8 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
 
       {motionTab === 'ik' ? (
         <IkControlView />
+      ) : motionTab === 'path' ? (
+        <PickPlaceView />
       ) : (
         <div className="joint-grid">
           {JOINT_ORDER.map((id) => {
@@ -430,6 +460,17 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
                         {isRunning ? <IconStop size={9} /> : <IconPlay size={9} />}
                         <span>{isRunning ? 'Stop' : 'Play'}</span>
                       </button>
+                    </div>
+
+                    <div className="joint-rpm-stats" title="Current / Min / Max motor RPM">
+                      <span>RPM</span>
+                      <span className="joint-rpm-val">
+                        {liveMotorRpm[id].toFixed(1)}
+                      </span>
+                      <span className="joint-rpm-minmax">
+                        min {motorRpmStats[id].minRpm.toFixed(1)} · max{' '}
+                        {motorRpmStats[id].maxRpm.toFixed(1)}
+                      </span>
                     </div>
 
                     {warning && <div className="joint-warning">{warning}</div>}

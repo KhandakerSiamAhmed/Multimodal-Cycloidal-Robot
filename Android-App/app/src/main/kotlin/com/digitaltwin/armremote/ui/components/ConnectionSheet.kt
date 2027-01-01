@@ -1,7 +1,9 @@
 package com.digitaltwin.armremote.ui.components
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -12,8 +14,11 @@ import androidx.compose.foundation.layout.defaultMinSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -34,10 +39,14 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.digitaltwin.armremote.R
 import com.digitaltwin.armremote.transport.ConnectionState
 import com.digitaltwin.armremote.transport.ScannedBluetoothDevice
 import com.digitaltwin.armremote.transport.TransportKind
@@ -58,6 +67,7 @@ import com.digitaltwin.armremote.ui.theme.TabularReadoutSmall
 import com.digitaltwin.armremote.ui.theme.TextMuted
 import com.digitaltwin.armremote.ui.theme.TextPrimary
 import com.digitaltwin.armremote.ui.theme.TextSecondary
+import com.digitaltwin.armremote.update.UpdateStatus
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -81,6 +91,11 @@ fun ConnectionSheet(
     onConnectClassicBt: (ScannedBluetoothDevice) -> Unit,
     onDisconnect: () -> Unit,
     onDismiss: () -> Unit,
+    updateStatus: UpdateStatus = UpdateStatus.Idle,
+    currentVersionLabel: String = "",
+    onCheckUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onInstallUpdate: (String) -> Unit = {},
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     ModalBottomSheet(
@@ -109,6 +124,11 @@ fun ConnectionSheet(
             onRefreshPairedBt = onRefreshPairedBt,
             onConnectClassicBt = onConnectClassicBt,
             onDisconnect = onDisconnect,
+            updateStatus = updateStatus,
+            currentVersionLabel = currentVersionLabel,
+            onCheckUpdates = onCheckUpdates,
+            onDownloadUpdate = onDownloadUpdate,
+            onInstallUpdate = onInstallUpdate,
         )
     }
 }
@@ -133,6 +153,11 @@ fun ConnectionSheetContent(
     onRefreshPairedBt: () -> Unit,
     onConnectClassicBt: (ScannedBluetoothDevice) -> Unit,
     onDisconnect: () -> Unit,
+    updateStatus: UpdateStatus = UpdateStatus.Idle,
+    currentVersionLabel: String = "",
+    onCheckUpdates: () -> Unit = {},
+    onDownloadUpdate: () -> Unit = {},
+    onInstallUpdate: (String) -> Unit = {},
 ) {
     var selectedTab by remember { mutableIntStateOf(0) } // 0=Wi-Fi, 1=BLE, 2=BT Classic
     var wifiSubMode by remember { mutableStateOf(TransportKind.WIFI_TWIN_WS) }
@@ -142,6 +167,7 @@ fun ConnectionSheetContent(
     Column(
         modifier = Modifier
             .fillMaxWidth()
+            .verticalScroll(rememberScrollState())
             .padding(horizontal = 16.dp)
             .padding(bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -151,12 +177,26 @@ fun ConnectionSheetContent(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(
-                text = "Connection",
-                fontSize = 16.sp,
-                fontWeight = FontWeight.SemiBold,
-                color = TextPrimary,
-            )
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+            ) {
+                Image(
+                    painter = painterResource(R.drawable.app_logo),
+                    contentDescription = "4-DOF Digital Twin logo",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .size(24.dp)
+                        .clip(RoundedCornerShape(4.dp))
+                        .border(1.dp, BorderStrong, RoundedCornerShape(4.dp)),
+                )
+                Text(
+                    text = "Connection",
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = TextPrimary,
+                )
+            }
             if (isConnectedOrConnecting) {
                 OutlinedButton(
                     onClick = onDisconnect,
@@ -373,6 +413,135 @@ fun ConnectionSheetContent(
                             }
                         }
                     }
+                }
+            }
+        }
+
+        if (currentVersionLabel.isNotEmpty()) {
+            HorizontalDivider(thickness = 1.dp, color = BorderHairline)
+            AppUpdateSection(
+                currentVersionLabel = currentVersionLabel,
+                updateStatus = updateStatus,
+                onCheckUpdates = onCheckUpdates,
+                onDownloadUpdate = onDownloadUpdate,
+                onInstallUpdate = onInstallUpdate,
+            )
+        }
+    }
+}
+
+@Composable
+private fun AppUpdateSection(
+    currentVersionLabel: String,
+    updateStatus: UpdateStatus,
+    onCheckUpdates: () -> Unit,
+    onDownloadUpdate: () -> Unit,
+    onInstallUpdate: (String) -> Unit,
+) {
+    Column(
+        modifier = Modifier.fillMaxWidth(),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Text(
+                text = "App Update",
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = TextPrimary,
+            )
+            Text(
+                text = currentVersionLabel,
+                style = TabularReadoutSmall.copy(color = TextMuted),
+            )
+        }
+
+        val statusText = when (updateStatus) {
+            UpdateStatus.Idle -> "GitHub Releases OTA (SHA-256 verified)"
+            UpdateStatus.Checking -> "Checking GitHub Releases…"
+            is UpdateStatus.UpToDate -> "Up to date"
+            is UpdateStatus.Available -> "Update available: v${updateStatus.release.versionName}"
+            is UpdateStatus.Downloading -> "Downloading v${updateStatus.release.versionName} · ${updateStatus.progressPercent}%"
+            is UpdateStatus.Verifying -> "Verifying SHA-256 checksum…"
+            is UpdateStatus.ReadyToInstall -> "Ready to install v${updateStatus.release.versionName}"
+            is UpdateStatus.Error -> updateStatus.message
+        }
+        val statusColor = when (updateStatus) {
+            is UpdateStatus.UpToDate -> StatusOkText
+            is UpdateStatus.Available, is UpdateStatus.ReadyToInstall -> AccentBlueText
+            is UpdateStatus.Error -> StatusErrText
+            else -> TextSecondary
+        }
+
+        Text(
+            text = statusText,
+            fontSize = 12.sp,
+            color = statusColor,
+        )
+
+        when (updateStatus) {
+            UpdateStatus.Checking, is UpdateStatus.Verifying -> {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AccentBlue,
+                    trackColor = BgRaised,
+                )
+            }
+            is UpdateStatus.Downloading -> {
+                LinearProgressIndicator(
+                    progress = { updateStatus.progressPercent.coerceIn(0, 100) / 100f },
+                    modifier = Modifier.fillMaxWidth(),
+                    color = AccentBlue,
+                    trackColor = BgRaised,
+                )
+            }
+            is UpdateStatus.Available -> {
+                Button(
+                    onClick = onDownloadUpdate,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                ) {
+                    Text(
+                        text = "Download v${updateStatus.release.versionName}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                    )
+                }
+            }
+            is UpdateStatus.ReadyToInstall -> {
+                Button(
+                    onClick = { onInstallUpdate(updateStatus.apkFilePath) },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    shape = RoundedCornerShape(6.dp),
+                    colors = ButtonDefaults.buttonColors(containerColor = AccentBlue),
+                ) {
+                    Text(
+                        text = "Install v${updateStatus.release.versionName}",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = TextPrimary,
+                    )
+                }
+            }
+            UpdateStatus.Idle, is UpdateStatus.UpToDate, is UpdateStatus.Error -> {
+                OutlinedButton(
+                    onClick = onCheckUpdates,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp),
+                    border = BorderStroke(1.dp, BorderStrong),
+                    shape = RoundedCornerShape(6.dp),
+                ) {
+                    Text("Check for Updates", fontSize = 13.sp, color = TextPrimary)
                 }
             }
         }

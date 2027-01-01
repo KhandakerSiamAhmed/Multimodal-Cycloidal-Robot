@@ -1,8 +1,29 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
   alias(libs.plugins.kotlin.serialization)
 }
+
+val versionPropsFile = rootProject.file("version.properties")
+val versionProps = Properties().apply {
+  if (versionPropsFile.exists()) {
+    versionPropsFile.inputStream().use { load(it) }
+  }
+}
+val appVersionCode = versionProps.getProperty("VERSION_CODE")?.toIntOrNull() ?: 1
+val appVersionName = versionProps.getProperty("VERSION_NAME")?.trim().takeUnless { it.isNullOrEmpty() } ?: "1.0.0"
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+  if (keystorePropsFile.exists()) {
+    keystorePropsFile.inputStream().use { load(it) }
+  }
+}
+val otaStorePath = keystoreProps.getProperty("storeFile")?.trim()
+val otaStoreFile = if (!otaStorePath.isNullOrEmpty()) file(otaStorePath) else null
+val hasOtaKeystore = otaStoreFile != null && otaStoreFile.exists()
 
 android {
   namespace = "com.digitaltwin.armremote"
@@ -11,13 +32,33 @@ android {
     applicationId = "com.digitaltwin.armremote"
     minSdk = 26
     targetSdk = 36
-    versionCode = 1
-    versionName = "1.0"
+    versionCode = appVersionCode
+    versionName = appVersionName
+    buildConfigField("String", "UPDATE_REPO", "\"KhandakerSiamAhmed/Digital-Twin-Arm-Remote\"")
+  }
+
+  if (hasOtaKeystore) {
+    signingConfigs {
+      create("ota") {
+        storeFile = otaStoreFile
+        storePassword = keystoreProps.getProperty("storePassword")
+        keyAlias = keystoreProps.getProperty("keyAlias")
+        keyPassword = keystoreProps.getProperty("keyPassword")
+      }
+    }
   }
 
   buildTypes {
+    debug {
+      if (hasOtaKeystore) {
+        signingConfig = signingConfigs.getByName("ota")
+      }
+    }
     release {
       isMinifyEnabled = false
+      if (hasOtaKeystore) {
+        signingConfig = signingConfigs.getByName("ota")
+      }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }
@@ -28,7 +69,7 @@ android {
   buildFeatures {
     compose = true
     aidl = false
-    buildConfig = false
+    buildConfig = true
     shaders = false
   }
 

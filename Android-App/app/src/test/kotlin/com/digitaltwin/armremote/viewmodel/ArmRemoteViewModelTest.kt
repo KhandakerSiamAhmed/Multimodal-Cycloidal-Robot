@@ -95,4 +95,37 @@ class ArmRemoteViewModelTest {
         assertEquals("home", JSONObject(fake.sentLines.last()).getString("type"))
         assertTrue(fake.sentLines.isNotEmpty())
     }
+
+    @Test
+    fun ikSingleAxisUpdatesPreserveOtherAxes() = runTest {
+        val fake = FakeTransport()
+        val vm = ArmRemoteViewModel()
+        vm.attachTransport(fake, "test:5173")
+        advanceUntilIdle()
+
+        val initial = Vec3Mm(120f, -80f, 190f)
+        vm.setIkTargetMm(initial, immediate = true)
+
+        vm.setIkTargetMm(vm.uiState.value.robotState.ik.targetMm.copy(x = 245.5f), immediate = true)
+        val afterX = vm.uiState.value.robotState.ik.targetMm
+        assertEquals(245.5f, afterX.x, 0.01f)
+        assertEquals(-80f, afterX.y, 0.01f)
+        assertEquals(190f, afterX.z, 0.01f)
+        val xCmd = JSONObject(fake.sentLines.last())
+        assertEquals("ik_target", xCmd.getString("type"))
+        assertEquals(245.5, xCmd.getDouble("x"), 0.01)
+        assertEquals(-80.0, xCmd.getDouble("y"), 0.01)
+        assertEquals(190.0, xCmd.getDouble("z"), 0.01)
+
+        vm.setIkTargetMm(vm.uiState.value.robotState.ik.targetMm.copy(y = -210.25f), immediate = true)
+        val afterY = vm.uiState.value.robotState.ik.targetMm
+        assertEquals(245.5f, afterY.x, 0.01f)
+        assertEquals(-210.25f, afterY.y, 0.01f)
+        assertEquals(190f, afterY.z, 0.01f)
+        val yCmd = JSONObject(fake.sentLines.last())
+        assertEquals("ik_target", yCmd.getString("type"))
+        assertEquals(245.5, yCmd.getDouble("x"), 0.01)
+        assertEquals(-210.25, yCmd.getDouble("y"), 0.01)
+        assertEquals(190.0, yCmd.getDouble("z"), 0.01)
+    }
 }
