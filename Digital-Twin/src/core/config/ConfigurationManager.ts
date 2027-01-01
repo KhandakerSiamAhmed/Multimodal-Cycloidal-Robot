@@ -1,5 +1,13 @@
 import { buildPlacementsFromManifest } from '../../cad/CadImportManager';
-import { rebuildChildrenMap, wouldCreateCycle } from '../assembly/transforms';
+import {
+  isTransformModified,
+  rebuildChildrenMap,
+  wouldCreateCycle,
+} from '../assembly/transforms';
+import {
+  createCadDefaultTransmissions,
+  createDefaultJointsForAssembly,
+} from '../kinematics/KinematicsEngine';
 import type {
   AppConfiguration,
   AssemblyRelationship,
@@ -12,7 +20,7 @@ import type {
 } from '../types';
 
 export const CONFIG_SCHEMA_VERSION = 1;
-export const AUTOSAVE_KEY = 'digital_twin.autosave.v1';
+export const AUTOSAVE_KEY = 'digital_twin.autosave.v2';
 export const SAVED_LIST_KEY = 'digital_twin.configs.v1';
 
 const JOINT_IDS: JointId[] = ['J1', 'J2', 'J3', 'J4'];
@@ -198,6 +206,9 @@ export function applyConfigurationToManifest(
   const placements: Record<string, ComponentPlacement> = deepClone(base.placements);
   const skippedIds: string[] = [];
   const duplicateSourceIds = new Set<string>();
+  const hasRevisionMismatch = config.assets.some(
+    (ref) => ref.assetId === manifest.assetId && ref.revision !== manifest.revision,
+  );
 
   // 1. Apply overrides for manifest nodes (first pass: fields & transforms)
   for (const [id, saved] of Object.entries(config.placements)) {
@@ -219,10 +230,15 @@ export function applyConfigurationToManifest(
       skippedIds.push(id);
       continue;
     }
+    const isRootNode = placements[id].parentId === null;
+    const keepSavedTransform =
+      isTransformModified(saved) && !(hasRevisionMismatch && isRootNode);
     placements[id] = {
       ...placements[id],
       name: saved.name || placements[id].name,
-      localTransform: deepClone(saved.localTransform),
+      localTransform: keepSavedTransform
+        ? deepClone(saved.localTransform)
+        : placements[id].localTransform,
       visible: saved.visible,
       locked: saved.locked,
     };
@@ -270,15 +286,50 @@ export function applyConfigurationToManifest(
 
   // 4. Preserve all 4 joint slots and merge transmissions
   const joints: Record<JointId, JointDef> = deepClone(fallbackJoints);
-  for (const jid of JOINT_IDS) {
-    if (config.joints[jid]) {
-      joints[jid] = deepClone(config.joints[jid]);
-    }
-  }
   const transmissions: Record<string, TransmissionDef> = {
     ...deepClone(fallbackTransmissions),
     ...deepClone(config.transmissions),
   };
+
+  if (hasRevisionMismatch) {
+    const cadTx = createCadDefaultTransmissions(placements);
+    for (const [txId, txDef] of Object.entries(cadTx)) {
+      if (!transmissions[txId]) {
+        transmissions[txId] = txDef;
+      }
+    }
+    const cadDefaults = createDefaultJointsForAssembly(placements);
+    for (const jid of JOINT_IDS) {
+      const savedJoint = config.joints[jid];
+      const cadDefault = cadDefaults[jid];
+      if (savedJoint && cadDefault) {
+        if (savedJoint.status === 'unconfigured') {
+          joints[jid] = cadDefault;
+        } else {
+          joints[jid] = {
+            ...deepClone(savedJoint),
+            parentComponentId: cadDefault.parentComponentId,
+            childComponentId: cadDefault.childComponentId,
+            additionalDrivenIds: cadDefault.additionalDrivenIds
+              ? [...cadDefault.additionalDrivenIds]
+              : undefined,
+            origin: cadDefault.origin ? deepClone(cadDefault.origin) : undefined,
+            axis: cadDefault.axis ? [...cadDefault.axis] : undefined,
+          };
+        }
+      } else if (savedJoint) {
+        joints[jid] = deepClone(savedJoint);
+      } else if (cadDefault) {
+        joints[jid] = cadDefault;
+      }
+    }
+  } else {
+    for (const jid of JOINT_IDS) {
+      if (config.joints[jid]) {
+        joints[jid] = deepClone(config.joints[jid]);
+      }
+    }
+  }
 
   return {
     placements,

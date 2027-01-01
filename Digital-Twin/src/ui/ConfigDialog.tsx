@@ -7,6 +7,7 @@ import { getSceneManager } from '../scene/sceneBridge';
 import { useAppStore } from '../state/useAppStore';
 import type { AppConfiguration } from '../core/types';
 import { ConfirmDialog } from './ConfirmDialog';
+import { IconClose } from './Icons';
 
 function mountDuplicates(
   duplicates: Array<{ sourceId: string; newId: string; rootOfDuplicate: boolean }>,
@@ -142,8 +143,13 @@ export function ConfigDialog() {
                   {isDirty ? ' (unsaved)' : ''}
                 </span>
               </span>
-              <button type="button" className="btn-icon" onClick={() => setOpen(false)}>
-                ✕
+              <button
+                type="button"
+                className="panel-close-btn"
+                onClick={() => setOpen(false)}
+                aria-label="Close Configurations"
+              >
+                <IconClose size={13} />
               </button>
             </div>
 
@@ -151,8 +157,8 @@ export function ConfigDialog() {
               {errorMsg && <div className="inline-error">{errorMsg}</div>}
 
               {manifest && (
-                <div className="compat-block" style={{ borderColor: 'var(--border)', background: 'var(--bg-surface)' }}>
-                  <div className="config-list-title" style={{ marginTop: 0, marginBottom: '6px' }}>
+                <div className="modal-section">
+                  <div className="config-list-title modal-section-title">
                     Active CAD Asset &amp; Revision
                   </div>
                   <div className="je-pick-row">

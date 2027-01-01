@@ -7,6 +7,7 @@ import { JOINT_ORDER } from '../core/kinematics/KinematicsEngine';
 import { useAppStore } from '../state/useAppStore';
 import type { JointId } from '../core/types';
 import type { HardwareEncoderSide } from '../hardware/HardwareInterface';
+import { IconClose, IconReset, IconTarget } from './Icons';
 
 export function HardwarePanel() {
   const open = useAppStore((s) => s.hardwarePanelOpen);
@@ -78,8 +79,13 @@ export function HardwarePanel() {
                 : hwState}
             </span>
           </span>
-          <button type="button" className="btn-icon" onClick={() => setOpen(false)}>
-            ✕
+          <button
+            type="button"
+            className="panel-close-btn"
+            onClick={() => setOpen(false)}
+            aria-label="Close Hardware Panel"
+          >
+            <IconClose size={13} />
           </button>
         </div>
 
@@ -288,25 +294,27 @@ export function HardwarePanel() {
             <div className="hw-tabs">
               <button
                 type="button"
-                className={`hw-tab${motorMode === 'continuous' ? ' active' : ''}`}
+                className={`hw-tab btn-icon-label${motorMode === 'continuous' ? ' active' : ''}`}
                 disabled={activeTransport !== 'serial'}
                 onClick={() => {
                   setMotorMode('continuous');
                   void esp32Bridge.sendMotorMode('continuous');
                 }}
               >
-                ↻ Continuous RPM
+                <IconReset size={12} />
+                <span>Continuous RPM</span>
               </button>
               <button
                 type="button"
-                className={`hw-tab${motorMode === 'pid' ? ' active' : ''}`}
+                className={`hw-tab btn-icon-label${motorMode === 'pid' ? ' active' : ''}`}
                 disabled={activeTransport !== 'serial'}
                 onClick={() => {
                   setMotorMode('pid');
                   void esp32Bridge.sendMotorMode('pid');
                 }}
               >
-                ◎ PID Target
+                <IconTarget size={12} />
+                <span>PID Target</span>
               </button>
             </div>
 
@@ -314,6 +322,7 @@ export function HardwarePanel() {
               <div className="hw-cmd-row">
                 <input
                   type="range"
+                  className="precision-slider"
                   min={-200}
                   max={200}
                   step={5}

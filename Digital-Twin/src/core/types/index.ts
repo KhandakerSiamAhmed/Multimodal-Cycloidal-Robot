@@ -156,11 +156,26 @@ export type IkStatus =
   | 'reached'
   | 'unreachable'
   | 'limit_clamped'
+  | 'singularity_blocked'
+  | 'jump_blocked'
   | 'no_driving_joints'
   | 'invalid_end_effector';
 
-export type IkSolverMode = 'analytical_2dof' | 'numerical_dls';
-export type IkBranchPreference = 'auto' | 0 | 1;
+export type SingularityKind =
+  | 'none'
+  | 'base_axis'
+  | 'elbow_extension'
+  | 'elbow_fold'
+  | 'jacobian';
+
+export type IkSolverMode = 'analytical' | 'numerical_dls';
+export type IkSolverUsed =
+  | 'analytical_2dof'
+  | 'analytical_3dof'
+  | 'analytical_4dof'
+  | 'numerical_dls';
+export type IkPitchMode = 'auto' | 'fixed';
+export type IkBranchPreference = 'auto' | 0 | 1 | 2 | 3;
 
 export interface Analytical2DofGeometry {
   joint1Id: JointId;
@@ -171,9 +186,36 @@ export interface Analytical2DofGeometry {
   zMaxWorldM: number;
 }
 
+export interface Analytical3DofGeometry {
+  jointIds: [JointId, JointId, JointId];
+  link1LengthM: number;
+  link2LengthM: number;
+  lateralOffsetM: number;
+  minReachM: number;
+  maxReachM: number;
+  zMinWorldM: number;
+  zMaxWorldM: number;
+}
+
+export interface Analytical4DofGeometry {
+  jointIds: [JointId, JointId, JointId, JointId];
+  link1LengthM: number;
+  link2LengthM: number;
+  link3LengthM: number;
+  lateralOffsetM: number;
+  minReachM: number;
+  maxReachM: number;
+  zMinWorldM: number;
+  zMaxWorldM: number;
+}
+
 export interface AnalyticalIkBranch {
   branchIndex: number;
   label: string;
+  branchKey?: string;
+  azimuthSide?: 'front' | 'back';
+  elbowSign?: 1 | -1;
+  elbowAngleRad?: number;
   outputAnglesRad: Partial<Record<JointId, number>>;
   motorAnglesRad: Partial<Record<JointId, number>>;
   achievedPositionWorld: Vec3;
@@ -195,35 +237,18 @@ export interface IkSolveResult {
   iterations: number;
   clampedJointIds: JointId[];
   message: string;
-  solverUsed?: IkSolverMode;
+  solverUsed?: IkSolverUsed;
   branches?: AnalyticalIkBranch[];
   selectedBranchIndex?: number;
   geometrySummary?: Analytical2DofGeometry;
+  geometrySummary3Dof?: Analytical3DofGeometry;
+  geometrySummary4Dof?: Analytical4DofGeometry;
+  achievedToolPitchRad?: number;
+  blocked?: boolean;
+  warning?: string | null;
+  singularityKind?: SingularityKind;
+  minSigmaMPerRad?: number;
+  pathType?: 'cartesian' | 'joint_space' | 'direct';
 }
 
 export type MotionPanelTab = 'fk' | 'ik';
-
-// Collision Detection (pure OBB + Allowed Collision Matrix types)
-export interface PartLocalBounds {
-  center: Vec3; // Local-frame bounding box center (metres)
-  halfExtents: Vec3; // Local-frame half extents [hx, hy, hz] (metres)
-}
-
-export type CollisionBehavior = 'stop' | 'warn';
-
-export interface CollisionContact {
-  id: string;
-  kind: 'part_pair' | 'ground';
-  componentAId: string;
-  componentAName: string;
-  componentBId: string | null;
-  componentBName: string;
-  penetrationM: number;
-}
-
-export interface CollisionReport {
-  hasCollision: boolean;
-  contacts: CollisionContact[];
-  collidingComponentIds: string[];
-  checkedPairCount: number;
-}

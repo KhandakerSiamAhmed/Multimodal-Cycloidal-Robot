@@ -1,7 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { NodeIO } from '@gltf-transform/core';
 import { beforeEach, describe, expect, it } from 'vitest';
 import { buildPlacementsFromManifest, validateManifest } from '../cad/CadImportManager';
 import { eulerDegToQuat, localToWorldTransform } from '../core/assembly/transforms';
@@ -9,10 +8,14 @@ import {
   computeEndEffectorWorldPose,
   computeForwardKinematics,
   computeJointOutput,
+  createCadDefaultTransmissions,
+  createDefaultJointsForAssembly,
   createRevADefaultJoints,
 } from '../core/kinematics/KinematicsEngine';
+import { getDrivingJointIds } from '../core/kinematics/InverseKinematicsSolver';
+import { computeJ4GroundPitchRad } from '../core/kinematics/J4OrientationLock';
 import { createInitialState, useAppStore } from './useAppStore';
-import type { ComponentPlacement, PartLocalBounds } from '../core/types';
+import type { ComponentPlacement } from '../core/types';
 
 function makePlacement(
   id: string,
@@ -165,35 +168,27 @@ describe('Phase 3 assembly editor store actions', () => {
   });
 
   it('fills unconfigured rev_A slots individually and resets J1 to exact CAD centreline', () => {
-    const base = makePlacement('current_assembly/base_assembly', null, [0, 0, 0]);
-    const shoulder = makePlacement('current_assembly/shoulder_assembly', null, [0, 0, 0]);
-    const carrier = makePlacement('current_assembly/base_assembly/full/output_carrier', null, [0, 0, 0]);
-    const m2020 = makePlacement('current_assembly/shoulder_assembly/2020_mount_new', null, [0, 0, 0]);
-    const ext = makePlacement('current_assembly/shoulder_assembly/2020', null, [0, 0, 0]);
-    const carrierSh = makePlacement(
-      'current_assembly/shoulder_assembly/shoulder_gear/output_carrier_shoulder',
-      null,
-      [0, 0, 0],
+    const __dirname = path.dirname(fileURLToPath(import.meta.url));
+    const manifestPath = path.resolve(
+      __dirname,
+      '../../public/models/current_assembly/rev_A/manifest.json',
     );
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
+    const { placements } = buildPlacementsFromManifest(manifest);
+    const baseId = 'current_assembly/base_assembly';
+    const shoulderId = 'current_assembly/shoulder_assembly';
 
     const init = createInitialState();
     useAppStore.setState({
       ...init,
-      components: {
-        [base.id]: base,
-        [shoulder.id]: shoulder,
-        [carrier.id]: carrier,
-        [m2020.id]: m2020,
-        [ext.id]: ext,
-        [carrierSh.id]: carrierSh,
-      },
+      components: placements,
       joints: {
         ...init.joints,
         J1: {
           ...init.joints.J1,
           status: 'provisional',
-          parentComponentId: base.id,
-          childComponentId: shoulder.id,
+          parentComponentId: baseId,
+          childComponentId: shoulderId,
           origin: { position: [0.010357, 0.00638, -0.02082], rotation: [0, 0, 0, 1] },
           axis: [0, 1, 0],
         },
@@ -341,7 +336,7 @@ describe('IK store actions (rev_A)', () => {
   it('defaults to analytical 2-DOF solver, switches branches, and supports numerical fallback', () => {
     const DEG = Math.PI / 180;
     const init = useAppStore.getState();
-    expect(init.ikSolverMode).toBe('analytical_2dof');
+    expect(init.ikSolverMode).toBe('analytical');
 
     const targetJoints = {
       ...init.joints,
@@ -391,120 +386,466 @@ describe('IK store actions (rev_A)', () => {
   });
 });
 
-describe('Collision detection store integration (rev_A)', () => {
+describe('4-DOF rev_B store integration', () => {
   const __dirname = path.dirname(fileURLToPath(import.meta.url));
-  const revADir = path.resolve(__dirname, '../../public/models/current_assembly/rev_A');
-  const manifestPath = path.join(revADir, 'manifest.json');
-  const glbPath = path.join(revADir, 'model.glb');
+  const revBManifestPath = path.resolve(
+    __dirname,
+    '../../public/models/current_assembly/rev_B/manifest.json',
+  );
 
-  async function seedWithRealBounds() {
-    const manifest = validateManifest(JSON.parse(fs.readFileSync(manifestPath, 'utf8')));
+  beforeEach(() => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revBManifestPath, 'utf8')));
     const { placements, rootIds, childrenByParent } = buildPlacementsFromManifest(manifest);
-    const io = new NodeIO();
-    const doc = await io.read(glbPath);
-    const localBounds: Record<string, PartLocalBounds> = {};
-    for (const node of doc.getRoot().listNodes()) {
-      const mesh = node.getMesh();
-      if (!mesh) continue;
-      let minX = Infinity, minY = Infinity, minZ = Infinity;
-      let maxX = -Infinity, maxY = -Infinity, maxZ = -Infinity;
-      for (const prim of mesh.listPrimitives()) {
-        const pos = prim.getAttribute('POSITION');
-        const arr = pos?.getArray();
-        if (!arr) continue;
-        for (let i = 0; i < arr.length; i += 3) {
-          if (arr[i] < minX) minX = arr[i];
-          if (arr[i] > maxX) maxX = arr[i];
-          if (arr[i + 1] < minY) minY = arr[i + 1];
-          if (arr[i + 1] > maxY) maxY = arr[i + 1];
-          if (arr[i + 2] < minZ) minZ = arr[i + 2];
-          if (arr[i + 2] > maxZ) maxZ = arr[i + 2];
-        }
-      }
-      if (minX <= maxX) {
-        localBounds[node.getName()] = {
-          center: [(minX + maxX) * 0.5, (minY + maxY) * 0.5, (minZ + maxZ) * 0.5],
-          halfExtents: [(maxX - minX) * 0.5, (maxY - minY) * 0.5, (maxZ - minZ) * 0.5],
-        };
-      }
-    }
-
     const init = createInitialState();
-    const defaults = createRevADefaultJoints(placements);
     useAppStore.setState({
       ...init,
       cadStatus: 'loaded',
       manifest,
       components: placements,
-      partLocalBounds: localBounds,
       rootComponentIds: rootIds,
       childrenByParent,
-      joints: { ...init.joints, ...defaults },
     });
-    useAppStore.getState().recomputeCollisionBaseline();
-  }
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+  });
 
-  it('blocks colliding FK moves and stops motor simulation in stop mode', async () => {
+  it('auto-populates J1–J4, CAD transmissions, and sets default TCP to servo_horn', () => {
+    const s = useAppStore.getState();
+    expect(s.transmissions.TX_ELBOW).toMatchObject({ ratio: 22, verified: false });
+    expect(s.transmissions.TX_WRIST).toMatchObject({ ratio: 1, verified: false });
+    for (const jid of ['J1', 'J2', 'J3', 'J4'] as const) {
+      expect(s.joints[jid].status).toBe('provisional');
+    }
+    s.setIkEnabled(true);
+    expect(useAppStore.getState().ikEndEffector?.componentId).toBe('current_assembly/servo_horn');
+  });
+
+  it('solves Analytical 3-DOF IK (L3=0), upgrades to 4-DOF with wrist offset, and supports Numerical DLS', () => {
     const DEG = Math.PI / 180;
-    await seedWithRealBounds();
-    expect(useAppStore.getState().collisionReport.hasCollision).toBe(false);
+    const init = useAppStore.getState();
+    const ee3 = {
+      componentId: 'current_assembly/servo_horn',
+      localOffset: [0, 0, 0] as [number, number, number],
+    };
+    const ee4 = {
+      componentId: 'current_assembly/servo_horn',
+      localOffset: [0.03, 0.01, 0] as [number, number, number],
+    };
+    const targetJoints = {
+      ...init.joints,
+      J1: { ...init.joints.J1, motorAngleRad: 35 * DEG * 11 },
+      J2: { ...init.joints.J2, motorAngleRad: -25 * DEG * 22 },
+      J3: { ...init.joints.J3, motorAngleRad: 50 * DEG * 22 },
+      J4: { ...init.joints.J4, motorAngleRad: -20 * DEG },
+    };
+    const fk = computeForwardKinematics(init.components, targetJoints, init.transmissions);
+    const targetPos3 = computeEndEffectorWorldPose(
+      init.components,
+      fk.effectiveLocalTransforms,
+      ee3,
+    )!.position;
+    const targetPos4 = computeEndEffectorWorldPose(
+      init.components,
+      fk.effectiveLocalTransforms,
+      ee4,
+    )!.position;
 
-    // Direct FK move to J2 = 90° (real self-collision with base) is blocked
-    useAppStore.getState().setJointOutputAngleRad('J2', 90 * DEG);
-    const afterDirect = useAppStore.getState();
-    expect(afterDirect.collisionReport.hasCollision).toBe(true);
+    // Zero wrist lever arm -> Analytical 3-DOF
+    init.setIkEnabled(true);
+    useAppStore.getState().setIkEndEffector(ee3);
+    useAppStore.getState().setIkTargetWorld(targetPos3, { solve: true });
+    const aRes3 = useAppStore.getState().ikLastResult!;
+    expect(aRes3.solverUsed).toBe('analytical_3dof');
+    expect(aRes3.status).toBe('reached');
+    expect(aRes3.iterations).toBe(0);
+    expect(aRes3.branches!.length).toBeGreaterThanOrEqual(4);
+
+    // Switch branch
+    useAppStore.getState().setIkBranchPreference(1);
+    const b1Res = useAppStore.getState().ikLastResult!;
+    expect(b1Res.selectedBranchIndex).toBe(1);
+    expect(b1Res.positionErrorM).toBeLessThan(0.0005);
+
+    // Non-zero wrist lever arm -> upgrades to Analytical 4-DOF
+    useAppStore.getState().setIkEndEffector(ee4);
+    useAppStore.getState().setIkTargetWorld(targetPos4, { solve: true });
+    const aRes4 = useAppStore.getState().ikLastResult!;
+    expect(aRes4.solverUsed).toBe('analytical_4dof');
+    expect(aRes4.status).toBe('reached');
+    expect(aRes4.iterations).toBe(0);
+
+    // Numerical DLS mode
+    useAppStore.getState().setIkSolverMode('numerical_dls');
+    useAppStore.getState().solveIkToTarget(targetPos4, { multiStart: true });
+    const nRes = useAppStore.getState().ikLastResult!;
+    expect(nRes.solverUsed).toBe('numerical_dls');
+    expect(nRes.status).toBe('reached');
+
+    // Keep unused imports referenced check safe
+    expect(Object.keys(createCadDefaultTransmissions(init.components)).length).toBe(2);
+    expect(Object.keys(createDefaultJointsForAssembly(init.components)).length).toBe(4);
+  });
+
+  it('preserves ikLastBranchKey across an outer-boundary excursion in Auto mode', () => {
+    const tgtStart: [number, number, number] = [0.28, -0.20, 0.24];
+    const tgtOut: [number, number, number] = [0.3276, -0.2343, 0.2317];
+    const tgtBack: [number, number, number] = [0.3185, -0.2196, 0.2388];
+
+    for (const desiredLabel of ['Front Up', 'Front Dn'] as const) {
+      const store = useAppStore.getState();
+      store.homeAllJoints();
+      store.setIkEnabled(true);
+      store.setIkBranchPreference('auto');
+
+      // Move inside and explicitly pick branch to establish memory
+      store.setIkTargetWorld(tgtStart, { solve: true });
+      const initBranches = useAppStore.getState().ikLastResult!.branches!;
+      const pickIdx = initBranches.findIndex((b) => b.label === desiredLabel);
+      expect(pickIdx).toBeGreaterThanOrEqual(0);
+      store.setIkBranchPreference(pickIdx as 0 | 1 | 2 | 3);
+      const expectedKey = useAppStore.getState().ikLastBranchKey;
+      expect(expectedKey).toBe(desiredLabel === 'Front Up' ? 'front:up' : 'front:dn');
+
+      // Switch back to Auto, keeping memory? Wait: switching to 'auto' clears memory,
+      // so establish memory directly in Auto by starting from that pose and solving tgtStart.
+      const savedPose = { ...useAppStore.getState().joints };
+      useAppStore.setState({ joints: savedPose, ikBranchPreference: 'auto', ikLastBranchKey: null });
+      useAppStore.getState().setIkTargetWorld(tgtStart, { solve: true });
+      expect(useAppStore.getState().ikLastBranchKey).toBe(expectedKey);
+
+      // Go outside boundary (elbow singularity / unreachable blocks motion while preserving branch memory!)
+      useAppStore.getState().setIkTargetWorld(tgtOut, { solve: true });
+      const outRes = useAppStore.getState().ikLastResult!;
+      expect(outRes.blocked).toBe(true);
+      expect(['singularity_blocked', 'unreachable']).toContain(outRes.status);
+      expect(useAppStore.getState().ikWarning).toBeTruthy();
+      expect(useAppStore.getState().ikLastBranchKey).toBe(expectedKey);
+
+      // Re-enter workspace -> restores the exact same elbow side and clears warning!
+      useAppStore.getState().setIkTargetWorld(tgtBack, { solve: true });
+      const backRes = useAppStore.getState().ikLastResult!;
+      expect(backRes.status).toBe('reached');
+      expect(useAppStore.getState().ikWarning).toBeNull();
+      expect(backRes.branches![backRes.selectedBranchIndex!].branchKey).toBe(expectedKey);
+    }
+  });
+});
+
+describe('IK pointer snapping', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const revAManifestPath = path.resolve(
+    __dirname,
+    '../../public/models/current_assembly/rev_A/manifest.json',
+  );
+  const revBManifestPath = path.resolve(
+    __dirname,
+    '../../public/models/current_assembly/rev_B/manifest.json',
+  );
+
+  const getLiveTcp = () => {
+    const s = useAppStore.getState();
+    const fk = computeForwardKinematics(s.components, s.joints, s.transmissions);
+    return computeEndEffectorWorldPose(
+      s.components,
+      fk.effectiveLocalTransforms,
+      s.ikEndEffector,
+    )!.position;
+  };
+
+  const expectVecClose = (a: [number, number, number], b: [number, number, number]) => {
+    expect(Math.hypot(a[0] - b[0], a[1] - b[1], a[2] - b[2])).toBeLessThan(1e-6);
+  };
+
+  beforeEach(() => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revBManifestPath, 'utf8')));
+    const { placements, rootIds, childrenByParent } = buildPlacementsFromManifest(manifest);
+    const init = createInitialState();
+    useAppStore.setState({
+      ...init,
+      cadStatus: 'loaded',
+      manifest,
+      components: placements,
+      rootComponentIds: rootIds,
+      childrenByParent,
+    });
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().setIkEnabled(true);
+  });
+
+  it('snaps ikTargetWorld to achieved TCP on unreachable IK solve while keeping status unreachable', () => {
+    const unreachableTarget: [number, number, number] = [1.2, -1.2, 1.2];
+    useAppStore.getState().setIkTargetWorld(unreachableTarget, { solve: true });
+    const s = useAppStore.getState();
+    expect(s.ikLastResult?.status).toBe('unreachable');
+    expectVecClose(s.ikTargetWorld!, s.ikLastResult!.achievedPositionWorld);
+    expectVecClose(s.ikTargetWorld!, getLiveTcp());
+  });
+
+  it('keeps dragged cursor during active drag (snapToAchieved: false) and snaps on commit', () => {
+    const farTarget: [number, number, number] = [1.1, -1.0, 0.9];
+    useAppStore.getState().setIkTargetWorld(farTarget, {
+      solve: true,
+      multiStart: false,
+      snapToAchieved: false,
+    });
+    const dragging = useAppStore.getState();
+    expectVecClose(dragging.ikTargetWorld!, farTarget);
+    expect(dragging.ikLastResult?.status).toBe('unreachable');
+
+    useAppStore.getState().setIkTargetWorld(farTarget, {
+      solve: true,
+      multiStart: false,
+      snapToAchieved: true,
+    });
+    const committed = useAppStore.getState();
+    expectVecClose(committed.ikTargetWorld!, getLiveTcp());
+  });
+
+  it('keeps ikTargetWorld snapped through FK edits, simulation steps, home, reset, and IK tab open', () => {
+    const DEG = Math.PI / 180;
+
+    useAppStore.getState().setJointOutputAngleRad('J1', 30 * DEG);
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+
+    useAppStore.getState().setJointMotorAngleRad('J2', 20 * DEG * 22);
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+
+    useAppStore.getState().setJointRunning('J3', true);
+    useAppStore.getState().stepSimulation(0.2);
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+
+    useAppStore.getState().homeAllJoints();
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+
+    useAppStore.getState().resetRevADefaultJoints();
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+
+    // Simulate stale target while on FK tab, then switch to IK tab -> snaps
+    useAppStore.setState({ motionTab: 'fk', ikTargetWorld: [9, 9, 9] });
+    useAppStore.getState().setMotionTab('ik');
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+
+    // Toggling ikLiveSolve back on snaps stale target to TCP
+    useAppStore.setState({ ikLiveSolve: false, ikTargetWorld: [8, 8, 8] });
+    useAppStore.getState().setIkLiveSolve(true);
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+  });
+
+  it('resets ikEndEffector to servo_horn and snaps TCP when switching from rev_A to rev_B', () => {
+    const revA = validateManifest(JSON.parse(fs.readFileSync(revAManifestPath, 'utf8')));
+    const aBuilt = buildPlacementsFromManifest(revA);
+    useAppStore.getState().setCadLoaded(revA, aBuilt.placements, aBuilt.rootIds, aBuilt.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    expect(useAppStore.getState().ikEndEffector?.componentId).toBe(
+      'current_assembly/shoulder_assembly/2020',
+    );
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+
+    const revB = validateManifest(JSON.parse(fs.readFileSync(revBManifestPath, 'utf8')));
+    const bBuilt = buildPlacementsFromManifest(revB);
+    useAppStore.getState().setCadLoaded(revB, bBuilt.placements, bBuilt.rootIds, bBuilt.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    expect(useAppStore.getState().ikEndEffector?.componentId).toBe('current_assembly/servo_horn');
+    expectVecClose(useAppStore.getState().ikTargetWorld!, getLiveTcp());
+  });
+
+  it('falls back to next default end-effector and snaps TCP when active EE is deleted', () => {
+    expect(useAppStore.getState().ikEndEffector?.componentId).toBe('current_assembly/servo_horn');
+    const del = useAppStore.getState().deleteComponent('current_assembly/servo_horn');
+    expect(del.ok).toBe(true);
+    const s = useAppStore.getState();
+    expect(s.ikEndEffector?.componentId).not.toBe('current_assembly/servo_horn');
+    expect(s.ikEndEffector).not.toBeNull();
+    expectVecClose(s.ikTargetWorld!, getLiveTcp());
+  });
+});
+
+describe('rev_C 4-DOF + J4 gripper holder store integration', () => {
+  const __dirname = path.dirname(fileURLToPath(import.meta.url));
+  const revCManifestPath = path.resolve(
+    __dirname,
+    '../../public/models/current_assembly/rev_C/manifest.json',
+  );
+
+  beforeEach(() => {
+    useAppStore.setState(createInitialState());
+  });
+
+  it('defaults to rev_C, wires gripper_holder into J4, uses gripper_mg_996_r TCP, and runs analytical 4-DOF IK with pitch control', () => {
+    expect(useAppStore.getState().activeAssetUrl).toBe('/models/current_assembly/rev_C');
+
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+
+    const s = useAppStore.getState();
+    expect(s.joints.J4.additionalDrivenIds).toContain('current_assembly/gripper_holder');
+    expect(s.ikEndEffector?.componentId).toBe(
+      'current_assembly/gripper_holder/gripper_mg_996_r',
+    );
     expect(
-      computeJointOutput(afterDirect.joints.J2, afterDirect.transmissions).outputAngleRad / DEG,
-    ).toBeCloseTo(0, 4);
-    expect(afterDirect.jointWarnings.J2).toMatch(/collision/i);
+      getDrivingJointIds(
+        'current_assembly/gripper_holder/gripper_mg_996_r',
+        s.components,
+        s.joints,
+        s.transmissions,
+      ),
+    ).toEqual(['J1', 'J2', 'J3', 'J4']);
 
-    // Start motor from J2 = 50° moving toward 90° -> stops on collision
-    useAppStore.getState().setJointOutputAngleRad('J2', 40 * DEG);
-    useAppStore.getState().setJointMotorVelocityRad('J2', 22 * 40 * DEG);
+    // Solve analytical 4-DOF IK to a reachable target with fixed -90° pitch (straight down)
+    useAppStore.getState().setIkTargetPitchDeg(-90);
+    const res = useAppStore.getState().solveIkToTarget([0.18, -0.18, 0.22]);
+    expect(res).not.toBeNull();
+    expect(res!.solverUsed).toBe('analytical_4dof');
+    expect(res!.activeJointIds).toEqual(['J1', 'J2', 'J3', 'J4']);
+    expect(res!.status).toBe('reached');
+    expect(res!.positionErrorM).toBeLessThan(0.0005);
+    expect((res!.achievedToolPitchRad! * 180) / Math.PI).toBeCloseTo(-90, 1);
+    expect(Math.abs(useAppStore.getState().joints.J4.motorAngleRad)).toBeGreaterThan(0.05);
+    expect(useAppStore.getState().ikTargetWorld![0]).toBeCloseTo(
+      res!.achievedPositionWorld[0],
+      5,
+    );
+  });
+
+  it('locks J4 ground angle parallel (0°), perpendicular (-90°), or custom (30°) across FK, simulation, and IK', () => {
+    const DEG = Math.PI / 180;
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+
+    const getGroundDeg = () => {
+      const s = useAppStore.getState();
+      return (computeJ4GroundPitchRad(s.components, s.joints, s.transmissions)! * 180) / Math.PI;
+    };
+
+    // Lock parallel to ground (0°) in FK mode
+    useAppStore.getState().setMotionTab('fk');
+    useAppStore.getState().setJ4OrientationLock(true, 0);
+    expect(useAppStore.getState().j4OrientationLockEnabled).toBe(true);
+    expect(useAppStore.getState().ikPitchMode).toBe('fixed');
+    expect(useAppStore.getState().ikTargetPitchDeg).toBe(0);
+    expect(getGroundDeg()).toBeCloseTo(0, 2);
+
+    // Move J2 and J3 -> J4 counter-rotates automatically to stay 0.0°
+    useAppStore.getState().setJointOutputAngleRad('J2', -30 * DEG);
+    expect(getGroundDeg()).toBeCloseTo(0, 2);
+    useAppStore.getState().setJointOutputAngleRad('J3', 55 * DEG);
+    expect(getGroundDeg()).toBeCloseTo(0, 2);
+
+    // Continuous motor simulation keeps J4 locked at 0.0°
     useAppStore.getState().setJointRunning('J2', true);
-    useAppStore.getState().stepSimulation(1.0); // would step to 80° (collides!)
-    const afterStep = useAppStore.getState();
-    expect(afterStep.runningJoints.J2).toBe(false);
-    expect(afterStep.collisionReport.hasCollision).toBe(true);
+    useAppStore.getState().stepSimulation(0.25);
+    expect(getGroundDeg()).toBeCloseTo(0, 2);
+    useAppStore.getState().stopAllJoints();
+
+    // Manual J4 edits & J4 Play are ignored while locked
+    const lockedJ4Motor = useAppStore.getState().joints.J4.motorAngleRad;
+    useAppStore.getState().setJointOutputAngleRad('J4', 75 * DEG);
+    useAppStore.getState().setJointRunning('J4', true);
+    expect(useAppStore.getState().joints.J4.motorAngleRad).toBeCloseTo(lockedJ4Motor, 6);
+    expect(useAppStore.getState().runningJoints.J4).toBe(false);
+
+    // Switch lock to -90° (perpendicular down) and custom +30°
+    useAppStore.getState().setJ4OrientationLock(true, -90);
+    expect(getGroundDeg()).toBeCloseTo(-90, 2);
+    useAppStore.getState().setJ4OrientationLock(true, 30);
+    expect(getGroundDeg()).toBeCloseTo(30, 2);
+
+    // Unlock restores manual J4 control without jumping and sets IK back to auto
+    const beforeUnlock = useAppStore.getState().joints.J4.motorAngleRad;
+    useAppStore.getState().setJ4OrientationLock(false);
+    expect(useAppStore.getState().j4OrientationLockEnabled).toBe(false);
+    expect(useAppStore.getState().ikPitchMode).toBe('auto');
+    expect(useAppStore.getState().joints.J4.motorAngleRad).toBeCloseTo(beforeUnlock, 6);
+    useAppStore.getState().setJointOutputAngleRad('J4', 45 * DEG);
+    expect(useAppStore.getState().joints.J4.motorAngleRad).not.toBeCloseTo(beforeUnlock, 3);
   });
 
-  it('allows warning-only motion and allows escaping out of collision in stop mode', async () => {
-    const DEG = Math.PI / 180;
-    await seedWithRealBounds();
+  it('blocks singular/unreachable IK moves without moving joints, sets/clears ikWarning, and animates smooth trajectories', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setIkEnabled(true);
 
-    useAppStore.getState().setCollisionBehavior('warn');
-    useAppStore.getState().setJointOutputAngleRad('J2', 90 * DEG);
-    const warned = useAppStore.getState();
-    expect(
-      computeJointOutput(warned.joints.J2, warned.transmissions).outputAngleRad / DEG,
-    ).toBeCloseTo(90, 4);
-    expect(warned.collisionReport.hasCollision).toBe(true);
+    // Move smoothly into a healthy workspace pose first (escaping Home β = 0°)
+    const safeTarget: [number, number, number] = [0.20, -0.18, 0.24];
+    const safeRes = useAppStore.getState().solveIkToTarget(safeTarget, { animate: false });
+    expect(safeRes?.status).toBe('reached');
+    expect(safeRes?.blocked).toBe(false);
+    expect(useAppStore.getState().ikWarning).toBeNull();
+    const safeMotors = {
+      J1: useAppStore.getState().joints.J1.motorAngleRad,
+      J2: useAppStore.getState().joints.J2.motorAngleRad,
+      J3: useAppStore.getState().joints.J3.motorAngleRad,
+      J4: useAppStore.getState().joints.J4.motorAngleRad,
+    };
+    const safeBranchKey = useAppStore.getState().ikLastBranchKey;
 
-    // Switch back to stop mode and escape back to 0°
-    useAppStore.getState().setCollisionBehavior('stop');
-    useAppStore.getState().setJointOutputAngleRad('J2', 0);
-    const escaped = useAppStore.getState();
-    expect(
-      computeJointOutput(escaped.joints.J2, escaped.transmissions).outputAngleRad / DEG,
-    ).toBeCloseTo(0, 4);
-    expect(escaped.collisionReport.hasCollision).toBe(false);
-  });
-
-  it('never blocks live hardware telemetry even in stop mode, while still flagging collision', async () => {
-    const DEG = Math.PI / 180;
-    await seedWithRealBounds();
-    useAppStore.getState().setCollisionBehavior('stop');
-    useAppStore.getState().setHardwareTargetJoint('J2');
-    useAppStore.getState().setHardwareEncoderSide('output');
-    useAppStore.getState().applyHardwareTelemetry({
-      cumulative: 90,
-      joint1: 90,
-      timestamp: Date.now(),
+    // Command singular J1 base-axis pose -> must NOT move, must set warning & preserve branch key
+    const blockedRes = useAppStore.getState().solveIkToTarget([0.0, 0.0, 0.30], {
+      isLiveDrag: true,
     });
-    const afterHw = useAppStore.getState();
+    expect(blockedRes?.blocked).toBe(true);
+    expect(blockedRes?.status).toBe('singularity_blocked');
+    expect(useAppStore.getState().ikWarning).toBeTruthy();
+    expect(useAppStore.getState().ikLastBranchKey).toBe(safeBranchKey);
+    expect(useAppStore.getState().joints.J1.motorAngleRad).toBeCloseTo(safeMotors.J1, 8);
+    expect(useAppStore.getState().joints.J2.motorAngleRad).toBeCloseTo(safeMotors.J2, 8);
+    expect(useAppStore.getState().joints.J3.motorAngleRad).toBeCloseTo(safeMotors.J3, 8);
+    expect(useAppStore.getState().joints.J4.motorAngleRad).toBeCloseTo(safeMotors.J4, 8);
+
+    // Discrete smooth move with animate: true -> populates ikTrajectory & clears warning
+    const nextTarget: [number, number, number] = [-0.18, -0.12, 0.25];
+    const animRes = useAppStore.getState().solveIkToTarget(nextTarget, {
+      animate: true,
+      isLiveDrag: false,
+    });
+    expect(animRes?.blocked).toBe(false);
+    expect(animRes?.status).toBe('reached');
+    expect(useAppStore.getState().ikWarning).toBeNull();
+    expect(useAppStore.getState().ikTrajectory).not.toBeNull();
+
+    // Advance trajectory smoothly to completion with bounded per-frame steps
+    let prevMotors = { ...safeMotors };
+    let frames = 0;
+    while (useAppStore.getState().ikTrajectory !== null && frames < 400) {
+      useAppStore.getState().stepIkTrajectory(0.02);
+      const s = useAppStore.getState();
+      for (const jid of ['J1', 'J2', 'J3', 'J4'] as const) {
+        const tx = s.transmissions[s.joints[jid].transmissionId!];
+        const dOutDeg =
+          (Math.abs(s.joints[jid].motorAngleRad - prevMotors[jid]) / tx.ratio) * (180 / Math.PI);
+        expect(dOutDeg).toBeLessThan(2.5);
+        prevMotors[jid] = s.joints[jid].motorAngleRad;
+      }
+      frames++;
+    }
+    expect(useAppStore.getState().ikTrajectory).toBeNull();
+    expect(frames).toBeGreaterThan(2);
+
+    const sFinal = useAppStore.getState();
+    const fk = computeForwardKinematics(sFinal.components, sFinal.joints, sFinal.transmissions);
+    const tcp = computeEndEffectorWorldPose(
+      sFinal.components,
+      fk.effectiveLocalTransforms,
+      sFinal.ikEndEffector,
+    )!.position;
     expect(
-      computeJointOutput(afterHw.joints.J2, afterHw.transmissions).outputAngleRad / DEG,
-    ).toBeCloseTo(90, 4);
-    expect(afterHw.collisionReport.hasCollision).toBe(true);
+      Math.hypot(tcp[0] - nextTarget[0], tcp[1] - nextTarget[1], tcp[2] - nextTarget[2]),
+    ).toBeLessThan(0.001);
   });
 });

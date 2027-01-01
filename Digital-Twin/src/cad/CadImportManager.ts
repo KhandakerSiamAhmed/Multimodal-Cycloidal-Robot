@@ -1,12 +1,10 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
-import { extractLocalBoundsForNode } from '../core/collision/CollisionEngine';
 import type {
   CadAssetCatalog,
   CadAssetManifest,
   CadNodeManifest,
   ComponentPlacement,
-  PartLocalBounds,
   Quat,
   Vec3,
 } from '../core/types';
@@ -21,7 +19,6 @@ export interface LoadedCadAsset extends BuiltPlacements {
   manifest: CadAssetManifest;
   sceneRoot: THREE.Object3D;
   nodeMap: Map<string, THREE.Object3D>;
-  partLocalBounds: Record<string, PartLocalBounds>;
 }
 
 function isFiniteNumberArray(value: unknown, expectedLen: number): value is number[] {
@@ -208,27 +205,18 @@ export async function loadCadAsset(baseUrl: string): Promise<LoadedCadAsset> {
     );
   }
 
-  const partLocalBounds: Record<string, PartLocalBounds> = {};
-  for (const [nodeId, obj] of nodeMap) {
-    const bounds = extractLocalBoundsForNode(obj, false);
-    if (bounds) {
-      partLocalBounds[nodeId] = bounds;
-    }
-  }
-
   const built = buildPlacementsFromManifest(manifest);
   return {
     manifest,
     sceneRoot: gltf.scene,
     nodeMap,
-    partLocalBounds,
     ...built,
   };
 }
 
 export async function parseExtraGlbFile(
   file: File,
-): Promise<{ sceneRoot: THREE.Object3D; displayName: string; localBounds: PartLocalBounds | null }> {
+): Promise<{ sceneRoot: THREE.Object3D; displayName: string }> {
   const buffer = await file.arrayBuffer();
   const loader = new GLTFLoader();
   try {
@@ -237,8 +225,7 @@ export async function parseExtraGlbFile(
     const wrapper = new THREE.Group();
     wrapper.name = displayName;
     wrapper.add(gltf.scene);
-    const localBounds = extractLocalBoundsForNode(wrapper, true);
-    return { sceneRoot: wrapper, displayName, localBounds };
+    return { sceneRoot: wrapper, displayName };
   } catch (err) {
     throw new Error(
       `Failed to import "${file.name}": ${err instanceof Error ? err.message : String(err)}`,
@@ -247,7 +234,7 @@ export async function parseExtraGlbFile(
 }
 
 const FALLBACK_CATALOG: CadAssetCatalog = {
-  defaultAsset: { assetId: 'current_assembly', revision: 'rev_A' },
+  defaultAsset: { assetId: 'current_assembly', revision: 'rev_C' },
   assets: [
     {
       assetId: 'current_assembly',
@@ -257,6 +244,18 @@ const FALLBACK_CATALOG: CadAssetCatalog = {
           revision: 'rev_A',
           path: '/models/current_assembly/rev_A',
           partInstanceCount: 33,
+          convertedAt: '',
+        },
+        {
+          revision: 'rev_B',
+          path: '/models/current_assembly/rev_B',
+          partInstanceCount: 53,
+          convertedAt: '',
+        },
+        {
+          revision: 'rev_C',
+          path: '/models/current_assembly/rev_C',
+          partInstanceCount: 56,
           convertedAt: '',
         },
       ],

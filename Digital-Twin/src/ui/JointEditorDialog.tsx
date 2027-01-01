@@ -1,10 +1,12 @@
 import { useEffect, useState } from 'react';
 import {
   computeAxisFromComponent,
-  createRevADefaultJoints,
+  createCadDefaultTransmissions,
+  createDefaultJointsForAssembly,
 } from '../core/kinematics/KinematicsEngine';
 import { useAppStore } from '../state/useAppStore';
 import type { JointStatus, Vec3 } from '../core/types';
+import { IconClose } from './Icons';
 
 const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
@@ -99,31 +101,35 @@ export function JointEditorDialog() {
     ]);
   };
 
-  const revADefaultForJoint = createRevADefaultJoints(components)[joint.id];
+  const cadDefaultForJoint = createDefaultJointsForAssembly(components)[joint.id];
 
   const handleLoadCadDefault = () => {
-    if (!revADefaultForJoint) return;
-    setName(revADefaultForJoint.name);
-    setStatus(revADefaultForJoint.status);
-    setParentId(revADefaultForJoint.parentComponentId ?? '');
-    setChildId(revADefaultForJoint.childComponentId ?? '');
+    if (!cadDefaultForJoint) return;
+    if (cadDefaultForJoint.transmissionId && !transmissions[cadDefaultForJoint.transmissionId]) {
+      const cadTx = createCadDefaultTransmissions(components)[cadDefaultForJoint.transmissionId];
+      if (cadTx) upsertTransmission(cadTx);
+    }
+    setName(cadDefaultForJoint.name);
+    setStatus(cadDefaultForJoint.status);
+    setParentId(cadDefaultForJoint.parentComponentId ?? '');
+    setChildId(cadDefaultForJoint.childComponentId ?? '');
     setAdditionalIds(
-      revADefaultForJoint.additionalDrivenIds ? [...revADefaultForJoint.additionalDrivenIds] : [],
+      cadDefaultForJoint.additionalDrivenIds ? [...cadDefaultForJoint.additionalDrivenIds] : [],
     );
     setOriginMm(
-      revADefaultForJoint.origin
+      cadDefaultForJoint.origin
         ? [
-            Number((revADefaultForJoint.origin.position[0] * 1000).toFixed(3)),
-            Number((revADefaultForJoint.origin.position[1] * 1000).toFixed(3)),
-            Number((revADefaultForJoint.origin.position[2] * 1000).toFixed(3)),
+            Number((cadDefaultForJoint.origin.position[0] * 1000).toFixed(3)),
+            Number((cadDefaultForJoint.origin.position[1] * 1000).toFixed(3)),
+            Number((cadDefaultForJoint.origin.position[2] * 1000).toFixed(3)),
           ]
         : [0, 0, 0],
     );
-    setAxis(revADefaultForJoint.axis ? [...revADefaultForJoint.axis] : [0, 0, 1]);
-    setTransmissionId(revADefaultForJoint.transmissionId ?? '');
-    setDirection(revADefaultForJoint.direction);
-    setZeroOffsetDeg(Number((revADefaultForJoint.zeroOffset * RAD_TO_DEG).toFixed(2)));
-    setLimitsEnabled(revADefaultForJoint.limits != null);
+    setAxis(cadDefaultForJoint.axis ? [...cadDefaultForJoint.axis] : [0, 0, 1]);
+    setTransmissionId(cadDefaultForJoint.transmissionId ?? '');
+    setDirection(cadDefaultForJoint.direction);
+    setZeroOffsetDeg(Number((cadDefaultForJoint.zeroOffset * RAD_TO_DEG).toFixed(2)));
+    setLimitsEnabled(cadDefaultForJoint.limits != null);
     setErrorMsg(null);
   };
 
@@ -205,8 +211,13 @@ export function JointEditorDialog() {
           <span>
             Configure Joint <strong>{joint.id}</strong>
           </span>
-          <button type="button" className="btn-icon" onClick={() => setEditingJointId(null)}>
-            ✕
+          <button
+            type="button"
+            className="panel-close-btn"
+            onClick={() => setEditingJointId(null)}
+            aria-label="Close Joint Editor"
+          >
+            <IconClose size={13} />
           </button>
         </div>
 
@@ -329,7 +340,8 @@ export function JointEditorDialog() {
             </div>
             <div className="prop-hint">
               Tip: Pick a concentric part like <code>DigitalTwinOutput Carrier</code>,{' '}
-              <code>DigitalTwinshaft</code>, or <code>DigitalTwinOutput CarrierShoulder</code> —
+              <code>DigitalTwinshaft</code>, <code>DigitalTwinOutput CarrierShoulder</code>,{' '}
+              <code>DigitalTwinJ3 Output Carrier</code>, or <code>DigitalTwin Servo Horn</code> —
               assembly origins are often offset from the shaft centreline.
             </div>
           </div>
@@ -494,13 +506,13 @@ export function JointEditorDialog() {
         </div>
 
         <div className="modal-footer">
-          {revADefaultForJoint && (
+          {cadDefaultForJoint && (
             <button
               type="button"
               className="btn-secondary"
               style={{ marginRight: 'auto' }}
               onClick={handleLoadCadDefault}
-              title="Load exact rev A gearbox output carrier origin & axis"
+              title="Load exact CAD origin, axis & driven chain for this joint"
             >
               Use CAD Default
             </button>

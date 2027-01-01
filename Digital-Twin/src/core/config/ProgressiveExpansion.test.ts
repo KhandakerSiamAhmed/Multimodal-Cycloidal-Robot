@@ -3,6 +3,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { describe, expect, it } from 'vitest';
 import { buildPlacementsFromManifest, validateManifest } from '../../cad/CadImportManager';
+import { localToWorldTransform } from '../assembly/transforms';
 import { createInitialState, useAppStore } from '../../state/useAppStore';
 import {
   computeForwardKinematics,
@@ -28,17 +29,27 @@ function loadRealManifest(): CadAssetManifest {
 }
 
 describe('Phase 5: progressive CAD expansion', () => {
-  it('ships a valid catalog.json indexing current_assembly@rev_A', () => {
+  it('ships a valid catalog.json indexing current_assembly@rev_A, rev_B, and rev_C (default)', () => {
     const catalog = JSON.parse(fs.readFileSync(CATALOG_PATH, 'utf8')) as CadAssetCatalog;
     expect(catalog.defaultAsset).toEqual({
       assetId: 'current_assembly',
-      revision: 'rev_A',
+      revision: 'rev_C',
     });
     const entry = catalog.assets.find((a) => a.assetId === 'current_assembly');
-    expect(entry?.revisions[0]).toMatchObject({
+    expect(entry?.revisions.find((r) => r.revision === 'rev_A')).toMatchObject({
       revision: 'rev_A',
       path: '/models/current_assembly/rev_A',
       partInstanceCount: 33,
+    });
+    expect(entry?.revisions.find((r) => r.revision === 'rev_B')).toMatchObject({
+      revision: 'rev_B',
+      path: '/models/current_assembly/rev_B',
+      partInstanceCount: 53,
+    });
+    expect(entry?.revisions.find((r) => r.revision === 'rev_C')).toMatchObject({
+      revision: 'rev_C',
+      path: '/models/current_assembly/rev_C',
+      partInstanceCount: 56,
     });
   });
 
@@ -158,5 +169,71 @@ describe('Phase 5: progressive CAD expansion', () => {
     expect(applied.relationships.rel_keep).toBeDefined();
     expect(applied.joints.J1.transmissionId).toBe('TX_BASE');
     expect(applied.joints.J2.transmissionId).toBe('TX_SHOULDER');
+  });
+
+  it('migrates a real rev_A configuration onto the real rev_B manifest without data loss', () => {
+    const revA = loadRealManifest();
+    const revBPath = path.resolve(
+      __dirname,
+      '../../../public/models/current_assembly/rev_B/manifest.json',
+    );
+    const revB = validateManifest(JSON.parse(fs.readFileSync(revBPath, 'utf8')));
+    const { placements } = buildPlacementsFromManifest(revA);
+    const init = createInitialState();
+    const joints = { ...init.joints, ...createRevADefaultJoints(placements) };
+
+    const revAConfig = createConfiguration({
+      id: 'cfg_real_rev_a',
+      name: 'Real rev_A',
+      manifest: revA,
+      placements,
+      relationships: {},
+      joints,
+      transmissions: init.transmissions,
+    });
+
+    const report = checkConfigCompatibility(revAConfig, revB);
+    expect(report.compatible).toBe(false);
+    expect(report.revisionMismatches).toEqual([
+      { assetId: 'current_assembly', expected: 'rev_A', actual: 'rev_B' },
+    ]);
+    expect(report.newInManifest.length).toBe(22);
+    expect(report.missingInManifest.length).toBe(0);
+    expect(report.modifiedSourceFiles.length).toBeGreaterThan(0);
+
+    const applied = applyConfigurationToManifest(revAConfig, revB, init.joints, init.transmissions);
+    const pureRevB = buildPlacementsFromManifest(revB).placements;
+    expect(Object.keys(applied.placements).length).toBe(60);
+    expect(applied.placements['current_assembly/servo_horn']).toBeDefined();
+    expect(applied.placements['current_assembly/j_3_gear']).toBeDefined();
+    expect(applied.joints.J1.transmissionId).toBe('TX_BASE');
+    expect(applied.joints.J2.transmissionId).toBe('TX_SHOULDER');
+
+    // Root stays at rev_B's imported origin (not rev_A's shifted [-0.692, 1.395, -0.850])
+    for (let i = 0; i < 3; i++) {
+      expect(applied.placements['current_assembly'].localTransform.position[i]).toBeCloseTo(
+        pureRevB['current_assembly'].importedTransform.position[i],
+        6,
+      );
+    }
+
+    // World poses of shoulder_assembly/2020 and j_3_output_carrier match pure rev_B (zero detachment)
+    for (const checkId of [
+      'current_assembly/shoulder_assembly/2020',
+      'current_assembly/j_3_gear/j_3_output_carrier',
+    ]) {
+      const migratedWorld = localToWorldTransform(checkId, applied.placements).position;
+      const expectedWorld = localToWorldTransform(checkId, pureRevB).position;
+      for (let i = 0; i < 3; i++) {
+        expect(Math.abs(migratedWorld[i] - expectedWorld[i])).toBeLessThan(1e-4);
+      }
+    }
+
+    // J1 includes new downstream rev_B links, J2 origin matches shifted rev_B shoulder frame, J3/J4 configured
+    expect(applied.joints.J1.additionalDrivenIds).toContain('current_assembly/j_3_gear');
+    expect(applied.joints.J1.additionalDrivenIds).toContain('current_assembly/servo_horn');
+    expect(applied.joints.J2.origin?.position[0]).toBeCloseTo(-1.013491, 3);
+    expect(applied.joints.J3.status).toBe('provisional');
+    expect(applied.joints.J4.status).toBe('provisional');
   });
 });

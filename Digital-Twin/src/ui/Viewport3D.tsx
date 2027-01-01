@@ -13,6 +13,15 @@ import {
 import { registerSceneManager } from '../scene/sceneBridge';
 import { SceneManager } from '../scene/SceneManager';
 import { useAppStore } from '../state/useAppStore';
+import type { ViewPreset } from '../core/types';
+import { IconAxes, IconClose, IconCompass, IconFit, IconGrid } from './Icons';
+
+const VIEW_PRESETS: Array<{ id: ViewPreset; label: string; title: string }> = [
+  { id: 'iso', label: 'Iso', title: 'Isometric view' },
+  { id: 'top', label: 'Top', title: 'Top view (XY)' },
+  { id: 'front', label: 'Front', title: 'Front view' },
+  { id: 'right', label: 'Right', title: 'Right view' },
+];
 
 export function Viewport3D() {
   const containerRef = useRef<HTMLDivElement | null>(null);
@@ -35,10 +44,8 @@ export function Viewport3D() {
   const ikEndEffector = useAppStore((s) => s.ikEndEffector);
   const ikTargetWorld = useAppStore((s) => s.ikTargetWorld);
   const ikLastResult = useAppStore((s) => s.ikLastResult);
-  const collisionEnabled = useAppStore((s) => s.collisionEnabled);
-  const collisionBehavior = useAppStore((s) => s.collisionBehavior);
-  const collisionReport = useAppStore((s) => s.collisionReport);
-  const setCollisionBehavior = useAppStore((s) => s.setCollisionBehavior);
+  const ikWarning = useAppStore((s) => s.ikWarning);
+  const ikTrajectory = useAppStore((s) => s.ikTrajectory);
   const cadStatus = useAppStore((s) => s.cadStatus);
   const cadError = useAppStore((s) => s.cadError);
   const activeAssetUrl = useAppStore((s) => s.activeAssetUrl);
@@ -46,12 +53,18 @@ export function Viewport3D() {
   const statusMessage = useAppStore((s) => s.statusMessage);
 
   const selectComponent = useAppStore((s) => s.selectComponent);
+  const setCameraMode = useAppStore((s) => s.setCameraMode);
+  const toggleGrid = useAppStore((s) => s.toggleGrid);
+  const toggleAxes = useAppStore((s) => s.toggleAxes);
+  const toggleJointAxes = useAppStore((s) => s.toggleJointAxes);
+  const requestView = useAppStore((s) => s.requestView);
   const setCadLoading = useAppStore((s) => s.setCadLoading);
   const setCadLoaded = useAppStore((s) => s.setCadLoaded);
   const setCadError = useAppStore((s) => s.setCadError);
   const setCatalog = useAppStore((s) => s.setCatalog);
   const triggerCadReload = useAppStore((s) => s.triggerCadReload);
   const setStatusMessage = useAppStore((s) => s.setStatusMessage);
+  const clearIkWarning = useAppStore((s) => s.clearIkWarning);
 
   useEffect(() => {
     const el = containerRef.current;
@@ -72,11 +85,23 @@ export function Viewport3D() {
     manager.setIkCallbacks({
       onTargetDrag: (worldPos) => {
         const s = useAppStore.getState();
-        s.setIkTargetWorld(worldPos, { solve: s.ikLiveSolve, multiStart: false });
+        s.setIkTargetWorld(worldPos, {
+          solve: s.ikLiveSolve,
+          multiStart: false,
+          snapToAchieved: false,
+          isLiveDrag: true,
+          animate: false,
+        });
       },
       onTargetCommit: (worldPos) => {
         const s = useAppStore.getState();
-        s.setIkTargetWorld(worldPos, { solve: s.ikLiveSolve, multiStart: false });
+        s.setIkTargetWorld(worldPos, {
+          solve: s.ikLiveSolve,
+          multiStart: false,
+          snapToAchieved: true,
+          isLiveDrag: true,
+          animate: false,
+        });
       },
     });
 
@@ -133,7 +158,6 @@ export function Viewport3D() {
           asset.placements,
           asset.rootIds,
           asset.childrenByParent,
-          asset.partLocalBounds,
         );
 
         if (previousConfig) {
@@ -148,12 +172,19 @@ export function Viewport3D() {
           }
           useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
           useAppStore.getState().initDefaultIkEndEffector();
-          useAppStore.getState().recomputeCollisionBaseline();
           return;
         }
 
         const autosaved = loadAutosave();
-        if (autosaved) {
+        const matchesLoadedRevision = Boolean(
+          autosaved &&
+            autosaved.assets.some(
+              (a) =>
+                a.assetId === asset.manifest.assetId &&
+                a.revision === asset.manifest.revision,
+            ),
+        );
+        if (autosaved && matchesLoadedRevision) {
           const res = useAppStore.getState().requestApplyConfig(autosaved);
           if (res.applied && res.duplicatesToMount && res.duplicatesToMount.length > 0) {
             const roots = res.duplicatesToMount.filter((d) => d.rootOfDuplicate);
@@ -167,11 +198,9 @@ export function Viewport3D() {
           }
           useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
           useAppStore.getState().initDefaultIkEndEffector();
-          useAppStore.getState().recomputeCollisionBaseline();
         } else {
           useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
           useAppStore.getState().initDefaultIkEndEffector();
-          useAppStore.getState().recomputeCollisionBaseline();
           selectComponent(null);
         }
       })
@@ -273,6 +302,22 @@ export function Viewport3D() {
     return () => cancelAnimationFrame(rafId);
   }, [anyMotorRunning]);
 
+  // Smooth IK trajectory playback RAF loop (runs only while playing validated waypoints)
+  const hasActiveTrajectory = ikTrajectory !== null;
+  useEffect(() => {
+    if (!hasActiveTrajectory) return;
+    let rafId = 0;
+    let lastTime = performance.now();
+    const tick = (now: number) => {
+      const dtSec = Math.min((now - lastTime) / 1000, 0.05);
+      lastTime = now;
+      useAppStore.getState().stepIkTrajectory(dtSec);
+      rafId = requestAnimationFrame(tick);
+    };
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [hasActiveTrajectory]);
+
   useEffect(() => {
     if (cadStatus !== 'loaded') return;
     managerRef.current?.syncFromPlacements(components, fk.effectiveLocalTransforms);
@@ -287,15 +332,9 @@ export function Viewport3D() {
       tcpWorld: tcpPose?.position ?? null,
       targetWorld: ikTargetWorld,
       reachable: ikLastResult?.reachable ?? null,
+      blocked: Boolean(ikLastResult?.blocked),
     });
   }, [cadStatus, ikEnabled, motionTab, tcpPose, ikTargetWorld, ikLastResult]);
-
-  useEffect(() => {
-    if (cadStatus !== 'loaded') return;
-    managerRef.current?.setCollidingNodes(
-      collisionEnabled ? collisionReport.collidingComponentIds : [],
-    );
-  }, [cadStatus, collisionEnabled, collisionReport]);
 
   useEffect(() => {
     managerRef.current?.setSelected(selectedComponentId);
@@ -310,11 +349,18 @@ export function Viewport3D() {
     );
   }, [selectedComponentId, transformMode, transformSpace, components, ikEnabled]);
 
-  const topContact = collisionReport.contacts[0];
+  const modeCue = ikEnabled
+    ? 'IK Target'
+    : transformMode === 'translate'
+      ? `Move · ${transformSpace === 'world' ? 'World' : 'Local'}`
+      : transformMode === 'rotate'
+        ? `Rotate · ${transformSpace === 'world' ? 'World' : 'Local'}`
+        : null;
 
   return (
     <main className="viewport">
       <div ref={containerRef} className="viewport-canvas" />
+
       {cadStatus === 'error' && cadError && (
         <div className="viewport-error" role="alert">
           <div className="error-title">Failed to load CAD assembly</div>
@@ -324,40 +370,121 @@ export function Viewport3D() {
           </button>
         </div>
       )}
-      {collisionEnabled && collisionReport.hasCollision && topContact && (
-        <div className="viewport-collision-banner" role="alert">
-          <span className="collision-badge">
-            {collisionBehavior === 'stop' ? 'Motion Blocked' : 'Collision Warning'}
-          </span>
-          <span className="collision-detail">
-            {topContact.componentAName} ↔ {topContact.componentBName} (
-            {(topContact.penetrationM * 1000).toFixed(1)} mm)
-            {collisionReport.contacts.length > 1
-              ? ` +${collisionReport.contacts.length - 1} more`
-              : ''}
-          </span>
-          {collisionBehavior === 'stop' && (
-            <button
-              type="button"
-              className="btn-secondary btn-xxs"
-              onClick={() => setCollisionBehavior('warn')}
-            >
-              Allow (Warn)
-            </button>
-          )}
-        </div>
-      )}
+
       {statusMessage && (
         <div className="viewport-toast" role="status">
           {statusMessage}
         </div>
       )}
-      <div className="viewport-overlay">
-        <span>World: Z-up (Red +X · Green +Y · Blue +Z)</span>
-        <span className="overlay-sep">|</span>
-        <span>Grid: 50 mm</span>
-        <span className="overlay-sep">|</span>
-        <span>Keys: Q/W/E · X space</span>
+
+      {ikWarning && (
+        <div
+          className={`viewport-warning${
+            ikLastResult?.status === 'singularity_blocked' ||
+            ikLastResult?.status === 'jump_blocked'
+              ? ' warning-critical'
+              : ''
+          }`}
+          role="alert"
+        >
+          <span className="viewport-warning-text">{ikWarning}</span>
+          <button
+            type="button"
+            className="viewport-warning-close"
+            onClick={clearIkWarning}
+            title="Dismiss warning"
+            aria-label="Dismiss warning"
+          >
+            <IconClose size={11} />
+          </button>
+        </div>
+      )}
+
+      <div className="viewport-hud viewport-cam-bar" role="toolbar" aria-label="Camera controls">
+        <div className="hud-group" role="group" aria-label="View presets">
+          {VIEW_PRESETS.map((v) => (
+            <button
+              key={v.id}
+              type="button"
+              title={v.title}
+              onClick={() => requestView(v.id)}
+            >
+              {v.label}
+            </button>
+          ))}
+          <button
+            type="button"
+            title="Fit assembly in view (F)"
+            onClick={() => requestView('fit')}
+          >
+            <IconFit size={12} />
+            <span>Fit</span>
+          </button>
+        </div>
+        <span className="hud-sep" aria-hidden="true" />
+        <div className="hud-group" role="group" aria-label="Camera projection">
+          <button
+            type="button"
+            className={cameraMode === 'perspective' ? 'active' : ''}
+            onClick={() => setCameraMode('perspective')}
+            title="Perspective projection"
+          >
+            Persp
+          </button>
+          <button
+            type="button"
+            className={cameraMode === 'orthographic' ? 'active' : ''}
+            onClick={() => setCameraMode('orthographic')}
+            title="Orthographic projection"
+          >
+            Ortho
+          </button>
+        </div>
+      </div>
+
+      <div className="viewport-legend">
+        <span>Z-up</span>
+        <span className="overlay-sep">·</span>
+        <span>50 mm grid</span>
+        {modeCue && (
+          <>
+            <span className="overlay-sep">·</span>
+            <span className="legend-mode">{modeCue}</span>
+          </>
+        )}
+      </div>
+
+      <div className="viewport-hud viewport-display-bar" role="group" aria-label="Viewport display">
+        <button
+          type="button"
+          className={showGrid ? 'active' : ''}
+          onClick={toggleGrid}
+          title="Toggle ground grid"
+          aria-pressed={showGrid}
+        >
+          <IconGrid size={12} />
+          <span>Grid</span>
+        </button>
+        <button
+          type="button"
+          className={showAxes ? 'active' : ''}
+          onClick={toggleAxes}
+          title="Toggle world axes"
+          aria-pressed={showAxes}
+        >
+          <IconAxes size={12} />
+          <span>Axes</span>
+        </button>
+        <button
+          type="button"
+          className={showJointAxes ? 'active' : ''}
+          onClick={toggleJointAxes}
+          title="Toggle joint axes"
+          aria-pressed={showJointAxes}
+        >
+          <IconCompass size={12} />
+          <span>Joints</span>
+        </button>
       </div>
     </main>
   );

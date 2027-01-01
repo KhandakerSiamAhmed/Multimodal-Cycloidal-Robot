@@ -1,4 +1,4 @@
-import { useEffect } from 'react';
+import { useEffect, useState } from 'react';
 import { useAppStore } from './state/useAppStore';
 import { Toolbar } from './ui/Toolbar';
 import { AssemblyExplorer } from './ui/AssemblyExplorer';
@@ -9,10 +9,25 @@ import { ConfigDialog } from './ui/ConfigDialog';
 import { JointEditorDialog } from './ui/JointEditorDialog';
 import { HardwarePanel } from './ui/HardwarePanel';
 import { esp32Bridge } from './hardware/Esp32HardwareBridge';
+import { remoteControllerBridge } from './hardware/RemoteControllerBridge';
 
 export function App() {
+  const [explorerOpen, setExplorerOpen] = useState(true);
+  const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [motionOpen, setMotionOpen] = useState(true);
+
+  const selectedComponentId = useAppStore((s) => s.selectedComponentId);
+
+  // Auto-open Inspector when a component is selected
+  useEffect(() => {
+    if (selectedComponentId !== null) {
+      setInspectorOpen(true);
+    }
+  }, [selectedComponentId]);
+
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -30,6 +45,18 @@ export function App() {
       else if (key === 'e') store.setTransformMode('rotate');
       else if (key === 'x') {
         store.setTransformSpace(store.transformSpace === 'local' ? 'world' : 'local');
+      } else if (key === '[') {
+        setExplorerOpen((v) => !v);
+      } else if (key === ']') {
+        setInspectorOpen((v) => !v);
+      } else if (key === 'm') {
+        setMotionOpen((v) => !v);
+      } else if (key === 'i') {
+        if (store.cadStatus === 'loaded') {
+          store.setIkEnabled(!store.ikEnabled);
+        }
+      } else if (key === 'f') {
+        store.requestView('fit');
       } else if (key === 'escape') {
         store.selectComponent(null);
       }
@@ -56,23 +83,33 @@ export function App() {
       }
     });
 
+    remoteControllerBridge.start();
+
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       unsubState();
       unsubTelemetry();
+      remoteControllerBridge.stop();
       void esp32Bridge.disconnect();
     };
   }, []);
 
   return (
     <div className="app-shell">
-      <Toolbar />
+      <Toolbar
+        explorerOpen={explorerOpen}
+        inspectorOpen={inspectorOpen}
+        motionOpen={motionOpen}
+        onToggleExplorer={() => setExplorerOpen((v) => !v)}
+        onToggleInspector={() => setInspectorOpen((v) => !v)}
+        onToggleMotion={() => setMotionOpen((v) => !v)}
+      />
       <div className="workspace-row">
-        <AssemblyExplorer />
+        {explorerOpen && <AssemblyExplorer onClose={() => setExplorerOpen(false)} />}
         <Viewport3D />
-        <PropertiesPanel />
+        {inspectorOpen && <PropertiesPanel onClose={() => setInspectorOpen(false)} />}
       </div>
-      <MotionPanel />
+      {motionOpen && <MotionPanel onClose={() => setMotionOpen(false)} />}
       <ConfigDialog />
       <JointEditorDialog />
       <HardwarePanel />

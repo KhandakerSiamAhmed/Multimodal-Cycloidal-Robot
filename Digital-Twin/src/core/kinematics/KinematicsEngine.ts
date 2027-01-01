@@ -188,27 +188,56 @@ export function computeForwardKinematics(
 
     const originPos: Vec3 = joint.origin?.position ?? [0, 0, 0];
     const pivotMat = buildPivotMatrix(originPos, unitAxis, state.outputAngleRad);
-    const parentBaseWorld = computeWorldMatrix(parentId, placements);
+    const parentPostFkWorld = computePostFkWorldMatrix(
+      parentId,
+      placements,
+      effectiveLocalTransforms,
+    );
 
-    const drivenSet = new Set<string>([
+    const rawDrivenSet = new Set<string>([
       joint.childComponentId,
       ...(joint.additionalDrivenIds ?? []),
     ]);
 
-    for (const drivenId of drivenSet) {
-      const drivenPlacement = placements[drivenId];
-      if (!drivenPlacement) continue;
+    // Filter to maximal roots so an assembly and its descendant are never double-rotated
+    const drivenIds: string[] = [];
+    for (const candidateId of rawDrivenSet) {
+      if (!placements[candidateId]) continue;
+      let hasDrivenAncestor = false;
+      const visited = new Set<string>([candidateId]);
+      let curr: string | null = placements[candidateId].parentId;
+      while (curr !== null && !visited.has(curr)) {
+        visited.add(curr);
+        if (rawDrivenSet.has(curr)) {
+          hasDrivenAncestor = true;
+          break;
+        }
+        curr = placements[curr]?.parentId ?? null;
+      }
+      if (!hasDrivenAncestor) {
+        drivenIds.push(candidateId);
+      }
+    }
 
-      const directParentId = drivenPlacement.parentId;
-      const directParentBaseWorldInv =
+    // Snapshot pre-joint direct-parent post-FK world inverses before mutating effectiveLocalTransforms
+    const directParentWorldInvs = new Map<string, THREE.Matrix4>();
+    for (const drivenId of drivenIds) {
+      const directParentId = placements[drivenId].parentId;
+      const inv =
         directParentId && placements[directParentId]
-          ? computeWorldMatrix(directParentId, placements).invert()
+          ? computePostFkWorldMatrix(directParentId, placements, effectiveLocalTransforms).invert()
           : new THREE.Matrix4().identity();
+      directParentWorldInvs.set(drivenId, inv);
+    }
 
-      // Transform from joint parent frame P into driven node's direct parent frame p(c)
+    for (const drivenId of drivenIds) {
+      const drivenPlacement = placements[drivenId];
+      const directParentPostFkWorldInv = directParentWorldInvs.get(drivenId)!;
+
+      // Transform from joint parent frame P (post-FK) into driven node's direct parent frame p(c) (post-FK)
       const mToDirectParent = new THREE.Matrix4().multiplyMatrices(
-        directParentBaseWorldInv,
-        parentBaseWorld,
+        directParentPostFkWorldInv,
+        parentPostFkWorld,
       );
       const mToDirectParentInv = mToDirectParent.clone().invert();
 
@@ -294,16 +323,98 @@ export function computeAxisFromComponent(
   };
 }
 
+const REV_B_LINK2_ROOTS = [
+  'current_assembly/j_3_motor',
+  'current_assembly/j_3_motor_assembly',
+  'current_assembly/j_3_gt_2_20_t',
+  'current_assembly/j_3_gt_2_40_t',
+  'current_assembly/j_3_gear',
+];
+
+const REV_B_LINK3_ROOTS = [
+  'current_assembly/j_3_2020_mount',
+  'current_assembly/j_3_2020',
+];
+
+const REV_B_WRIST_ROOTS = [
+  'current_assembly/wrist_mount',
+  'current_assembly/wrist_servo_cover',
+  'current_assembly/6000_zz',
+  'current_assembly/6000_zz_inner',
+  'current_assembly/servo_horn',
+];
+
+const REV_C_J4_OUTPUT_ROOTS = [
+  'current_assembly/gripper_holder',
+];
+
+function round6(n: number): number {
+  const r = Math.round(n * 1e6) / 1e6;
+  return r === 0 ? 0 : r;
+}
+
+function roundVec6(v: Vec3): Vec3 {
+  return [round6(v[0]), round6(v[1]), round6(v[2])];
+}
+
 /**
- * Default J1 & J2 definitions derived from rev_A STEP geometry and user confirmations:
- *  - J1 (Base, 11:1, continuous): drives shoulder_assembly + base output_carrier
- *  - J2 (Shoulder, 22:1, continuous): drives 2020_mount_new + 2020 + output_carrier_shoulder
- * Both start `provisional` until the user visually confirms motion in the browser.
+ * Returns CAD-derived default transmissions for J3/J4 when their parts are present.
+ * Marked `verified: false` until confirmed by the user.
  */
-export function createRevADefaultJoints(
+export function createCadDefaultTransmissions(
+  placements: Record<string, ComponentPlacement>,
+): Record<string, TransmissionDef> {
+  const result: Record<string, TransmissionDef> = {};
+
+  const hasJ3 =
+    placements['current_assembly/j_3_gear'] &&
+    placements['current_assembly/j_3_gear/j_3_output_carrier'] &&
+    placements['current_assembly/j_3_2020_mount'] &&
+    placements['current_assembly/j_3_2020'];
+
+  if (hasJ3) {
+    result.TX_ELBOW = {
+      id: 'TX_ELBOW',
+      name: 'Elbow GT2 + Cycloidal (22:1, CAD-derived)',
+      ratio: 22,
+      verified: false,
+    };
+  }
+
+  const hasJ4 =
+    placements['current_assembly/wrist_mount/mg_996_r_v_2'] &&
+    placements['current_assembly/servo_horn'];
+
+  if (hasJ4) {
+    result.TX_WRIST = {
+      id: 'TX_WRIST',
+      name: 'Wrist MG996R Direct (1:1, CAD-derived)',
+      ratio: 1,
+      verified: false,
+    };
+  }
+
+  return result;
+}
+
+/**
+ * Dynamically derives default joint definitions (origins, axes, and full kinematic
+ * sibling chains) directly from the loaded assembly placements via `computeAxisFromComponent`:
+ *  - J1 (Base, 11:1, continuous): drives shoulder_assembly + base output_carrier + rev_B downstream
+ *  - J2 (Shoulder, 22:1, continuous): drives 2020_mount_new + 2020 + output_carrier_shoulder + rev_B downstream
+ *  - J3 (Elbow, 22:1 CAD-derived, continuous): drives j_3_2020_mount + j_3_output_carrier + j_3_2020 + wrist
+ *  - J4 (Wrist, 1:1 CAD-derived, continuous): drives servo_horn
+ * All start `provisional` until the user visually confirms motion in the browser.
+ */
+export function createDefaultJointsForAssembly(
   placements: Record<string, ComponentPlacement>,
 ): Partial<Record<JointId, JointDef>> {
   const result: Partial<Record<JointId, JointDef>> = {};
+
+  const existingLink2 = REV_B_LINK2_ROOTS.filter((id) => Boolean(placements[id]));
+  const existingLink3 = REV_B_LINK3_ROOTS.filter((id) => Boolean(placements[id]));
+  const existingWrist = REV_B_WRIST_ROOTS.filter((id) => Boolean(placements[id]));
+  const existingJ4Output = REV_C_J4_OUTPUT_ROOTS.filter((id) => Boolean(placements[id]));
 
   const hasJ1 =
     placements['current_assembly/base_assembly'] &&
@@ -311,22 +422,36 @@ export function createRevADefaultJoints(
     placements['current_assembly/base_assembly/full/output_carrier'];
 
   if (hasJ1) {
-    result.J1 = {
-      id: 'J1',
-      name: 'Base',
-      status: 'provisional',
-      parentComponentId: 'current_assembly/base_assembly',
-      childComponentId: 'current_assembly/shoulder_assembly',
-      additionalDrivenIds: ['current_assembly/base_assembly/full/output_carrier'],
-      origin: { position: [0.039606, 0.044582, 0.000836], rotation: [0, 0, 0, 1] },
-      axis: [0, 1, 0],
-      limits: null,
-      zeroOffset: 0,
-      direction: 1,
-      transmissionId: 'TX_BASE',
-      motorAngleRad: 0,
-      motorVelocityRadPerSec: Math.PI / 2,
-    };
+    const derived = computeAxisFromComponent(
+      'current_assembly/base_assembly',
+      'current_assembly/base_assembly/full/output_carrier',
+      [0, 1, 0],
+      placements,
+    );
+    if (derived) {
+      result.J1 = {
+        id: 'J1',
+        name: 'Base',
+        status: 'provisional',
+        parentComponentId: 'current_assembly/base_assembly',
+        childComponentId: 'current_assembly/shoulder_assembly',
+        additionalDrivenIds: [
+          'current_assembly/base_assembly/full/output_carrier',
+          ...existingLink2,
+          ...existingLink3,
+          ...existingWrist,
+          ...existingJ4Output,
+        ],
+        origin: { position: roundVec6(derived.origin.position), rotation: [0, 0, 0, 1] },
+        axis: roundVec6(derived.axis),
+        limits: null,
+        zeroOffset: 0,
+        direction: 1,
+        transmissionId: 'TX_BASE',
+        motorAngleRad: 0,
+        motorVelocityRadPerSec: Math.PI / 2,
+      };
+    }
   }
 
   const hasJ2 =
@@ -336,26 +461,109 @@ export function createRevADefaultJoints(
     placements['current_assembly/shoulder_assembly/shoulder_gear/output_carrier_shoulder'];
 
   if (hasJ2) {
-    result.J2 = {
-      id: 'J2',
-      name: 'Shoulder',
-      status: 'provisional',
-      parentComponentId: 'current_assembly/shoulder_assembly',
-      childComponentId: 'current_assembly/shoulder_assembly/2020_mount_new',
-      additionalDrivenIds: [
-        'current_assembly/shoulder_assembly/2020',
-        'current_assembly/shoulder_assembly/shoulder_gear/output_carrier_shoulder',
-      ],
-      origin: { position: [0.034578, 0.135002, 0.014117], rotation: [0, 0, 0, 1] },
-      axis: [0.997073, 0, -0.076454],
-      limits: null,
-      zeroOffset: 0,
-      direction: 1,
-      transmissionId: 'TX_SHOULDER',
-      motorAngleRad: 0,
-      motorVelocityRadPerSec: Math.PI / 2,
-    };
+    const derived = computeAxisFromComponent(
+      'current_assembly/shoulder_assembly',
+      'current_assembly/shoulder_assembly/shoulder_gear/output_carrier_shoulder',
+      [0, 1, 0],
+      placements,
+    );
+    if (derived) {
+      result.J2 = {
+        id: 'J2',
+        name: 'Shoulder',
+        status: 'provisional',
+        parentComponentId: 'current_assembly/shoulder_assembly',
+        childComponentId: 'current_assembly/shoulder_assembly/2020_mount_new',
+        additionalDrivenIds: [
+          'current_assembly/shoulder_assembly/2020',
+          'current_assembly/shoulder_assembly/shoulder_gear/output_carrier_shoulder',
+          ...existingLink2,
+          ...existingLink3,
+          ...existingWrist,
+          ...existingJ4Output,
+        ],
+        origin: { position: roundVec6(derived.origin.position), rotation: [0, 0, 0, 1] },
+        axis: roundVec6(derived.axis),
+        limits: null,
+        zeroOffset: 0,
+        direction: 1,
+        transmissionId: 'TX_SHOULDER',
+        motorAngleRad: 0,
+        motorVelocityRadPerSec: Math.PI / 2,
+      };
+    }
+  }
+
+  const hasJ3 =
+    placements['current_assembly/j_3_gear'] &&
+    placements['current_assembly/j_3_gear/j_3_output_carrier'] &&
+    placements['current_assembly/j_3_2020_mount'] &&
+    placements['current_assembly/j_3_2020'];
+
+  if (hasJ3) {
+    const derived = computeAxisFromComponent(
+      'current_assembly/j_3_gear',
+      'current_assembly/j_3_gear/j_3_output_carrier',
+      [0, -1, 0],
+      placements,
+    );
+    if (derived) {
+      result.J3 = {
+        id: 'J3',
+        name: 'Elbow',
+        status: 'provisional',
+        parentComponentId: 'current_assembly/j_3_gear',
+        childComponentId: 'current_assembly/j_3_2020_mount',
+        additionalDrivenIds: [
+          'current_assembly/j_3_gear/j_3_output_carrier',
+          'current_assembly/j_3_2020',
+          ...existingWrist,
+          ...existingJ4Output,
+        ],
+        origin: { position: roundVec6(derived.origin.position), rotation: [0, 0, 0, 1] },
+        axis: roundVec6(derived.axis),
+        limits: null,
+        zeroOffset: 0,
+        direction: 1,
+        transmissionId: 'TX_ELBOW',
+        motorAngleRad: 0,
+        motorVelocityRadPerSec: Math.PI / 2,
+      };
+    }
+  }
+
+  const hasJ4 =
+    placements['current_assembly/wrist_mount/mg_996_r_v_2'] &&
+    placements['current_assembly/servo_horn'];
+
+  if (hasJ4) {
+    const derived = computeAxisFromComponent(
+      'current_assembly/wrist_mount/mg_996_r_v_2',
+      'current_assembly/servo_horn',
+      [0, 0, 1],
+      placements,
+    );
+    if (derived) {
+      result.J4 = {
+        id: 'J4',
+        name: 'Wrist',
+        status: 'provisional',
+        parentComponentId: 'current_assembly/wrist_mount/mg_996_r_v_2',
+        childComponentId: 'current_assembly/servo_horn',
+        additionalDrivenIds: [...existingJ4Output],
+        origin: { position: roundVec6(derived.origin.position), rotation: [0, 0, 0, 1] },
+        axis: roundVec6(derived.axis),
+        limits: null,
+        zeroOffset: 0,
+        direction: 1,
+        transmissionId: 'TX_WRIST',
+        motorAngleRad: 0,
+        motorVelocityRadPerSec: Math.PI / 4,
+      };
+    }
   }
 
   return result;
 }
+
+export const createRevADefaultJoints = createDefaultJointsForAssembly;

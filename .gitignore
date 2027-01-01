@@ -1,4 +1,4 @@
-﻿# === PlatformIO (Firmware) ===
+# === PlatformIO (Firmware) ===
 .pio/
 .pioenvs/
 .piolibdeps/
@@ -61,7 +61,23 @@ temp/
 *.sldprt.lock
 *.sldasm.lock
 
-# === Node.js / Digital Twin v2 ===
+# === Node.js / Digital Twin ===
 node_modules/
 Digital-Twin/dist/
 Digital-Twin/.vite/
+
+# === Android / Gradle (Android-App/) ===
+Android-App/.gradle/
+Android-App/.kotlin/
+Android-App/build/
+Android-App/app/build/
+Android-App/local.properties
+*.apk
+*.aab
+*.iml
+
+# === Large Local CAD / Superseded GLB Binaries ===
+CAD/SW files/
+CAD/Step Files/
+Digital-Twin/public/models/current_assembly/rev_A/model.glb
+Digital-Twin/public/models/current_assembly/rev_B/model.glb

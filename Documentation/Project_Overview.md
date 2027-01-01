@@ -2,9 +2,9 @@
 
 ## Project Overview
 
-This project presents a **4-DOF prototype collaborative robotic manipulator (cobot)** developed as a modular platform for automated light-assembly and laboratory tasks. Built around a decentralized wireless control architecture, low-cost off-the-shelf hardware, 3D-printed cycloidal gearboxes, and a browser-based **Digital Twin v2**, the system is designed for multi-modal interaction and real-time disturbance compensation.
+This project presents a **4-DOF prototype collaborative robotic manipulator (cobot)** (`R⊥R∥R∥R`, Yaw-Pitch-Pitch-Pitch) developed as a modular platform for automated light-assembly and laboratory tasks. Built around a decentralized wireless control architecture, low-cost off-the-shelf hardware, 3D-printed cycloidal gearboxes, a browser-based **Digital Twin** (`rev_C`), and a native **Android FK/IK controller**, the system is designed for multi-modal interaction and real-time disturbance compensation.
 
-> **Current Status:** Base (**J1**, 11:1 cycloidal) and Shoulder (**J2**, 22:1 compound GT2 + cycloidal, 2020 extrusion output) CAD and the 4-DOF **Digital Twin v2** (`Digital-Twin/`) are complete. **J3** and **J4** CAD, ratios, and limits are upcoming (TBD).
+> **Current Status:** Full 4-DOF + gripper holder CAD (**`rev_C`**), the **Digital Twin** (`Digital-Twin/`), the LAN WebSocket/HTTP + Bluetooth SPP remote bridge (`robot-remote-v1`), and the native **Android controller** (`Android-App/`) are implemented and tested. J3 and J4 ratios/direction signs/limits remain **provisional** pending physical confirmation.
 
 ---
 
@@ -32,14 +32,15 @@ This project presents a **4-DOF prototype collaborative robotic manipulator (cob
 (3) Voice Commands                | - State Machine       |    < 1 ms)   +-------------------------------+
     Cloud NLP          ---------> +-----------+-----------+
                                               |               ESP-NOW    +-------------------------------+
-(4) Digital Twin v2                           +------------------------> | Node 2: Shoulder Joint (J2)   |
+(4) Digital Twin (rev_C)                      +------------------------> | Node 2: Shoulder Joint (J2)   |
     Browser (Three.js) <== USB Serial (115200) / Wi-Fi HTTP =========== | - ESP32-C6 | AS5600 | 22:1    |
-    Telemetry & Control                       |   (current J1 proto)     | - NEMA 23 + TB6600 Driver     |
-                                              |                          +-------------------------------+
-                                              |
-                                              |               ESP-NOW    +-------------------------------+
-                                              +------------------------> | Node 3 (J3) & Node 4 (J4)     |
-                                                                         | - Upcoming / TBD CAD & Ratios |
+    IK / Singularity Guard                    |   (current J1 proto)     | - NEMA 23 + TB6600 Driver     |
+          ^                                   |                          +-------------------------------+
+          | WS / HTTP / BT SPP                |
+(5) Android Controller                        |               ESP-NOW    +-------------------------------+
+    Kotlin + Compose (FK/IK)                  +------------------------> | Node 3 (J3) & Node 4 (J4)     |
+                                                                         | - CAD done (rev_C)            |
+                                                                         | - J3 22:1 / J4 1:1 provisional|
                                                                          +-------------------------------+
 ```
 
@@ -53,12 +54,12 @@ The mechanical structure combines **2020 aluminum extrusion profiles** with 3D-p
 
 | Joint Node | Physical Joint | CAD Status | Actuator | Motor Driver | Drivetrain Reduction |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Node 1** | **Base (J1)** | Done (SolidWorks 2025) | NEMA 17 Stepper | TMC2209 (Silent / Micro-stepping) | Cycloidal (**11:1**) |
-| **Node 2** | **Shoulder (J2)** | Done (SolidWorks 2025, 2020 extrusion output) | NEMA 23 Stepper | TB6600 (High-current) | GT2 20T→40T (2:1) → Cycloidal (11:1) = **22:1** |
-| **Node 3** | **Joint 3 (J3)** | Upcoming (TBD) | TBD | TBD | TBD |
-| **Node 4** | **Joint 4 (J4)** | Upcoming (TBD) | TBD | TBD | TBD |
+| **Node 1** | **Base (J1, Yaw)** | Done (`rev_C`) | NEMA 17 Stepper | TMC2209 (Silent / Micro-stepping) | Cycloidal (**11:1**, verified) |
+| **Node 2** | **Shoulder (J2, Pitch)** | Done (`rev_C`) | NEMA 23 Stepper | TB6600 (High-current) | GT2 20T→40T (2:1) → Cycloidal (11:1) = **22:1** (verified) |
+| **Node 3** | **Elbow (J3, Pitch)** | Done (`rev_C`) | NEMA 17 Stepper (CAD) | TBD | GT2 20T→40T (2:1) → Cycloidal (11:1) = **22:1** (provisional) |
+| **Node 4** | **Wrist (J4, Pitch)** | Done (`rev_C`) | MG996R Servo | Direct drive | **1:1** round servo horn (provisional) |
 
-* **End Effector (planned):** Compliant **Fin-Ray mechanical gripper** for adaptive grasping of diverse workpiece geometries.
+* **End Effector:** `GripperHolder L/R` + `Gripper mg996R` servo mount integrated in `rev_C` (compliant **Fin-Ray mechanical gripper** fingers planned).
 
 ---
 
@@ -75,17 +76,31 @@ The mechanical structure combines **2020 aluminum extrusion profiles** with 3D-p
 
 ### 3. Digital Twin Subsystem (`Digital-Twin/`)
 
-* **Stack:** Vite 6 + React 18 + TypeScript 5 + plain Three.js (`0.170.0`) + Zustand 5 + Vitest.
+* **Stack:** Vite 6 + React 18 + TypeScript 5 + plain Three.js (`0.170.0`) + Zustand 5 + Vitest (`116/116` tests passing).
 * **Features:**
-  * Z-up 3D viewer loaded from lean indexed runtime assets (`Digital-Twin/public/models/current_assembly/rev_A/model.glb`, `9.50 MB`, + `manifest.json` + `catalog.json`).
-  * Interactive assembly editor (move/rotate gizmo, reparenting, clone, extra GLB import, versioned JSON configs with SHA256 compatibility diffs).
-  * 4-DOF joint slots (J1 11:1 & J2 22:1 pre-configured as `provisional`, J3 & J4 ready as `unconfigured`), black-box transmission model, pivot-based FK, and gearbox-output `0°–360°` simulation controls.
-  * **Live Hardware Telemetry & Control (`HardwarePanel`):** Connects directly to the existing ESP32-C6 firmware over **USB Web Serial (`115200` baud)** or **Wi-Fi HTTP** (`/status` with `/angle` fallback, `/api/zero`), displaying AS5600 diagnostics (angle, cumulative, RPM, raw `/4096`, AGC, magnet status, RSSI, Hz) and mapping encoder feedback to either motor shaft (`÷ R`) or gearbox output (`1:1`).
-* **CAD Expansion Workflow:** See `Documentation/Digital-Twin/J3_J4_Integration_Guide.md` for exporting and integrating J3/J4 (`rev_B`).
+  * Z-up 3D viewer loaded from `Digital-Twin/public/models/current_assembly/rev_C/model.glb` (`17.20 MB`, 56 part instances, 53 unique parts, 64 nodes) with pure PBR material styling and procedural studio `RoomEnvironment` IBL.
+  * Interactive precision graphite engineering UI, assembly editor, and versioned JSON configs with SHA256 compatibility diffs.
+  * Sibling-safe post-FK solver across J1–J4 with black-box transmission models and dynamic CAD frame derivation.
+  * Closed-form **Analytical 4-DOF IK** (`R⊥R∥R∥R`, `'auto'`/`'fixed'` pitch, 4 branches), **3-DOF IK**, **2-DOF IK**, and **Numerical DLS** fallback.
+  * **J4 Ground-Angle Lock** (`0°`, `±90°`, custom) and **Singularity Guard** with subdivided Cartesian checks, smooth joint-space arc fallback, and hard blocking with warnings.
+  * **Live Hardware Telemetry (`HardwarePanel`):** USB Web Serial (`115200` baud) or Wi-Fi HTTP (`/status` with `/angle` fallback, `/api/zero`) with AS5600 diagnostics and Soft Zero.
+  * **Remote Controller Bridge (`robot-remote-v1`):** Zero-dependency Vite WebSocket relay (`/ws/remote`), HTTP endpoints (`/api/remote/info`, `/state`, `/command`), and optional Web Serial Bluetooth SPP bridge.
 
 ---
 
-### 4. Multi-Modal Input Modalities (Planned / Semester 2)
+### 4. Native Android Controller (`Android-App/`)
+
+* **Stack:** Kotlin + Jetpack Compose (Material 3), `com.digitaltwin.armremote` (`minSdk 26`, `targetSdk 36`, JDK 17).
+* **Features:**
+  * **FK tab:** J1–J4 sliders/readouts and **J4 Ground-Angle Lock** control.
+  * **IK tab:** Planar XY jog pad, Z elevation track, `1 / 5 / 10 / 25 mm` steppers, pitch mode/angle, and branch selector.
+  * **Persistent Top Control Bar:** Live link state, `HOME`, and `STOP`.
+  * **Transports:** Wi-Fi WebSocket (`/ws/remote` to Digital Twin), Wi-Fi HTTP (ESP32-C6), BLE Nordic UART Service (NUS), and Bluetooth Classic SPP (RFCOMM).
+  * Follows [`Documentation/Digital-Twin/Android_UI_Guidelines.md`](Digital-Twin/Android_UI_Guidelines.md).
+
+---
+
+### 5. Multi-Modal Input Modalities (Planned / Semester 2)
 
 * **Teleoperation (Leader-Follower):** Passive unactuated master replica arm fitted with AS5600 magnetic absolute encoders for kinesthetic teaching and direct joint mirroring.
 * **Vision / Object Detection:** Overhead camera feeding an **OpenCV pipeline** for coordinate tracking, target identification, and automated spatial localization.
@@ -99,10 +114,10 @@ The mechanical structure combines **2020 aluminum extrusion profiles** with 3D-p
 * Backlash-free multi-axis synchronized tracking across variable payload profiles.
 * Deterministic, low-latency wireless data interchange across all distributed actuator nodes.
 * Robust disturbance rejection and vibration suppression via localized ADRC loops.
-* Real-time browser Digital Twin synchronized with physical ESP32-C6 + AS5600 telemetry.
+* Real-time browser Digital Twin synchronized with physical ESP32-C6 + AS5600 telemetry and remote Android control.
 
 **Future Enhancements**
-* Complete J3 & J4 mechanical CAD, firmware nodes, and full 4-DOF kinematics.
+* Confirm physical J3/J4 parameters, build remaining ESP32-C6 joint firmware nodes, and deploy the ESP32-S3 master.
 * Migration to field-oriented control (FOC) brushless DC (BLDC) actuators for dynamic backdrivability.
 * Direct torque sensing for ISO-compliant collaborative power and force limiting (PFL).
 * Real-time spatial edge-AI vision overlays for automated obstacle detection and dynamic path replanning.

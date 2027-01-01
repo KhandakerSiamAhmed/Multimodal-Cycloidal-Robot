@@ -1,7 +1,7 @@
 {
   "defaultAsset": {
     "assetId": "current_assembly",
-    "revision": "rev_A"
+    "revision": "rev_C"
   },
   "assets": [
     {
@@ -13,6 +13,18 @@
           "path": "/models/current_assembly/rev_A",
           "partInstanceCount": 33,
           "convertedAt": "2026-12-27T21:48:47.047Z"
+        },
+        {
+          "revision": "rev_B",
+          "path": "/models/current_assembly/rev_B",
+          "partInstanceCount": 53,
+          "convertedAt": "2026-12-30T16:36:27.344Z"
+        },
+        {
+          "revision": "rev_C",
+          "path": "/models/current_assembly/rev_C",
+          "partInstanceCount": 56,
+          "convertedAt": "2027-01-01T00:05:54.903Z"
         }
       ]
     }

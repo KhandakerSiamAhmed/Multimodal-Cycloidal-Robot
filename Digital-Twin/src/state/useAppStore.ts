@@ -16,22 +16,19 @@ import {
   upsertSavedConfig,
 } from '../core/config/ConfigurationManager';
 import {
-  buildCollisionBaseline,
-  detectCollisions,
-  EMPTY_COLLISION_REPORT,
-  totalPenetration,
-} from '../core/collision/CollisionEngine';
-import { solveAnalytical2DofIk } from '../core/kinematics/AnalyticalIk2Dof';
+  computeJ4GroundPitchRad,
+  solveJ4ForGroundPitch,
+} from '../core/kinematics/J4OrientationLock';
 import {
   getDefaultEndEffector,
-  getDrivingJointIds,
-  solveInverseKinematics,
 } from '../core/kinematics/InverseKinematicsSolver';
+import { planSmoothIkMotion } from '../core/kinematics/SingularityGuard';
 import {
   computeEndEffectorWorldPose,
   computeForwardKinematics,
   computeJointOutput,
-  createRevADefaultJoints,
+  createCadDefaultTransmissions,
+  createDefaultJointsForAssembly,
   isJointConfigured,
   JOINT_ORDER,
 } from '../core/kinematics/KinematicsEngine';
@@ -51,19 +48,17 @@ import type {
   CadAssetManifest,
   CadLoadStatus,
   CameraMode,
-  CollisionBehavior,
-  CollisionReport,
   ComponentPlacement,
   ConfigCompatibilityReport,
   EndEffectorConfig,
   IkBranchPreference,
+  IkPitchMode,
   IkSolveResult,
   IkSolverMode,
   JointDef,
   JointId,
   LocalTransform,
   MotionPanelTab,
-  PartLocalBounds,
   TransformMode,
   TransformSpace,
   TransmissionDef,
@@ -84,6 +79,14 @@ export interface PendingConfigApply {
 export interface DuplicateMountSpec {
   sourceId: string;
   idMap: Record<string, string>;
+}
+
+export interface IkTrajectoryState {
+  activeJointIds: JointId[];
+  waypoints: Array<Partial<Record<JointId, number>>>; // motor angles (rad), index 0 = start
+  segmentIndex: number;
+  segmentProgress: number;
+  maxOutputSpeedRadPerSec: number;
 }
 
 export interface AppDataState {
@@ -114,17 +117,17 @@ export interface AppDataState {
   ikEnabled: boolean;
   ikLiveSolve: boolean;
   ikSolverMode: IkSolverMode;
+  ikPitchMode: IkPitchMode;
+  ikTargetPitchDeg: number;
+  j4OrientationLockEnabled: boolean;
+  j4LockedAngleDeg: number;
   ikBranchPreference: IkBranchPreference;
+  ikLastBranchKey: string | null;
   ikEndEffector: EndEffectorConfig | null;
   ikTargetWorld: Vec3 | null;
   ikLastResult: IkSolveResult | null;
-  partLocalBounds: Record<string, PartLocalBounds>;
-  collisionEnabled: boolean;
-  collisionBehavior: CollisionBehavior;
-  collisionCheckGround: boolean;
-  collisionAllowedPairs: string[];
-  collisionRestBelowGroundIds: string[];
-  collisionReport: CollisionReport;
+  ikWarning: string | null;
+  ikTrajectory: IkTrajectoryState | null;
   hardwarePanelOpen: boolean;
   hardwareState: HardwareConnectionState;
   hardwareTransport: HardwareTransport;
@@ -160,7 +163,6 @@ export interface AppStore extends AppDataState {
     placements: Record<string, ComponentPlacement>,
     rootIds: string[],
     childrenByParent: Record<string, string[]>,
-    partLocalBounds?: Record<string, PartLocalBounds>,
   ) => void;
   setCadError: (error: string) => void;
   setCatalog: (catalog: CadAssetCatalog) => void;
@@ -184,7 +186,6 @@ export interface AppStore extends AppDataState {
     name: string,
     parentId: string | null,
     sourceFileName: string,
-    localBounds?: PartLocalBounds | null,
   ) => void;
   deleteComponent: (id: string) => { ok: boolean; error?: string };
 
@@ -198,16 +199,8 @@ export interface AppStore extends AppDataState {
   resetRevADefaultJoints: (targetId?: JointId) => void;
   updateJointConfig: (id: JointId, patch: Partial<JointDef>) => void;
   upsertTransmission: (tx: TransmissionDef) => void;
-  setJointMotorAngleRad: (
-    id: JointId,
-    angleRad: number,
-    options?: { allowCollision?: boolean },
-  ) => void;
-  setJointOutputAngleRad: (
-    id: JointId,
-    outputAngleRad: number,
-    options?: { allowCollision?: boolean },
-  ) => void;
+  setJointMotorAngleRad: (id: JointId, angleRad: number) => void;
+  setJointOutputAngleRad: (id: JointId, outputAngleRad: number) => void;
   setJointMotorVelocityRad: (id: JointId, velocityRadPerSec: number) => void;
   setJointRunning: (id: JointId, running: boolean) => void;
   flipJointVelocityDirection: (id: JointId) => void;
@@ -221,21 +214,39 @@ export interface AppStore extends AppDataState {
   setIkEnabled: (enabled: boolean) => void;
   setIkLiveSolve: (live: boolean) => void;
   setIkSolverMode: (mode: IkSolverMode) => void;
+  setIkPitchMode: (mode: IkPitchMode) => void;
+  setIkTargetPitchDeg: (deg: number, options?: { animate?: boolean }) => void;
+  setJ4OrientationLock: (
+    enabled: boolean,
+    angleDeg?: number,
+    options?: { animate?: boolean },
+  ) => void;
+  lockJ4ToCurrentAngle: () => void;
   setIkBranchPreference: (pref: IkBranchPreference) => void;
   setIkEndEffector: (config: EndEffectorConfig) => void;
   snapIkTargetToCurrentTcp: () => void;
-  setIkTargetWorld: (pos: Vec3, options?: { solve?: boolean; multiStart?: boolean }) => void;
+  setIkTargetWorld: (
+    pos: Vec3,
+    options?: {
+      solve?: boolean;
+      multiStart?: boolean;
+      snapToAchieved?: boolean;
+      isLiveDrag?: boolean;
+      animate?: boolean;
+    },
+  ) => void;
   solveIkToTarget: (
     targetOverride?: Vec3,
-    options?: { multiStart?: boolean },
+    options?: {
+      multiStart?: boolean;
+      snapToAchieved?: boolean;
+      isLiveDrag?: boolean;
+      animate?: boolean;
+    },
   ) => IkSolveResult | null;
-
-  // Collision Detection
-  setCollisionEnabled: (enabled: boolean) => void;
-  setCollisionBehavior: (behavior: CollisionBehavior) => void;
-  setCollisionCheckGround: (check: boolean) => void;
-  recomputeCollisionBaseline: () => void;
-  evaluateCurrentCollisions: () => CollisionReport;
+  stepIkTrajectory: (dtSec: number) => void;
+  cancelIkTrajectory: () => void;
+  clearIkWarning: () => void;
 
   // ESP32-C6 live hardware telemetry & control
   setHardwarePanelOpen: (open: boolean) => void;
@@ -335,7 +346,7 @@ export function createInitialState(): AppDataState {
     cadStatus: 'idle',
     cadError: null,
     catalog: null,
-    activeAssetUrl: '/models/current_assembly/rev_A',
+    activeAssetUrl: '/models/current_assembly/rev_C',
     manifest: null,
     rootComponentIds: [],
     childrenByParent: {},
@@ -350,18 +361,18 @@ export function createInitialState(): AppDataState {
     motionTab: 'fk',
     ikEnabled: false,
     ikLiveSolve: true,
-    ikSolverMode: 'analytical_2dof',
+    ikSolverMode: 'analytical',
+    ikPitchMode: 'auto',
+    ikTargetPitchDeg: 0,
+    j4OrientationLockEnabled: false,
+    j4LockedAngleDeg: 0,
     ikBranchPreference: 'auto',
+    ikLastBranchKey: null,
     ikEndEffector: null,
     ikTargetWorld: null,
     ikLastResult: null,
-    partLocalBounds: {},
-    collisionEnabled: true,
-    collisionBehavior: 'stop',
-    collisionCheckGround: true,
-    collisionAllowedPairs: [],
-    collisionRestBelowGroundIds: [],
-    collisionReport: EMPTY_COLLISION_REPORT,
+    ikWarning: null,
+    ikTrajectory: null,
     hardwarePanelOpen: false,
     hardwareState: 'disconnected',
     hardwareTransport: 'serial',
@@ -392,48 +403,55 @@ function cloneTransform(t: LocalTransform): LocalTransform {
   };
 }
 
-function checkCandidateJoints(
-  s: AppDataState,
-  candidateJoints: Record<JointId, JointDef>,
-  allowCollision = false,
-): { blocked: boolean; report: CollisionReport } {
-  if (!s.collisionEnabled || Object.keys(s.partLocalBounds).length === 0) {
-    return { blocked: false, report: EMPTY_COLLISION_REPORT };
-  }
-  const allowedSet = new Set(s.collisionAllowedPairs);
-  const restBelowSet = new Set(s.collisionRestBelowGroundIds);
-  const candReport = detectCollisions({
-    placements: s.components,
-    localBounds: s.partLocalBounds,
-    joints: candidateJoints,
-    transmissions: s.transmissions,
-    allowedPairs: allowedSet,
-    restBelowGroundIds: restBelowSet,
-    checkGroundPlane: s.collisionCheckGround,
-  });
+function computeTcpWorld(
+  components: Record<string, ComponentPlacement>,
+  joints: Record<JointId, JointDef>,
+  transmissions: Record<string, TransmissionDef>,
+  endEffector: EndEffectorConfig | null,
+): Vec3 | null {
+  if (!endEffector || !components[endEffector.componentId]) return null;
+  const fk = computeForwardKinematics(components, joints, transmissions);
+  const pose = computeEndEffectorWorldPose(components, fk.effectiveLocalTransforms, endEffector);
+  return pose ? [...pose.position] : null;
+}
 
-  if (!candReport.hasCollision || allowCollision || s.collisionBehavior === 'warn') {
-    return { blocked: false, report: candReport };
-  }
+function syncIkTargetToTcp(
+  s: Pick<AppDataState, 'ikEndEffector' | 'ikTargetWorld'>,
+  components: Record<string, ComponentPlacement>,
+  joints: Record<JointId, JointDef>,
+  transmissions: Record<string, TransmissionDef>,
+): Vec3 | null {
+  return computeTcpWorld(components, joints, transmissions, s.ikEndEffector) ?? s.ikTargetWorld;
+}
 
-  // In 'stop' mode, allow steps that strictly reduce existing penetration so the user can escape
-  const curReport = detectCollisions({
-    placements: s.components,
-    localBounds: s.partLocalBounds,
-    joints: s.joints,
-    transmissions: s.transmissions,
-    allowedPairs: allowedSet,
-    restBelowGroundIds: restBelowSet,
-    checkGroundPlane: s.collisionCheckGround,
-  });
-  if (
-    curReport.hasCollision &&
-    totalPenetration(candReport) < totalPenetration(curReport) - 1e-5
-  ) {
-    return { blocked: false, report: candReport };
-  }
-
-  return { blocked: true, report: candReport };
+function applyJ4LockIfEnabled(
+  components: Record<string, ComponentPlacement>,
+  joints: Record<JointId, JointDef>,
+  transmissions: Record<string, TransmissionDef>,
+  warnings: Record<JointId, string | null>,
+  enabled: boolean,
+  lockedAngleDeg: number,
+): { joints: Record<JointId, JointDef>; warnings: Record<JointId, string | null> } {
+  if (!enabled) return { joints, warnings };
+  const sol = solveJ4ForGroundPitch(
+    components,
+    joints,
+    transmissions,
+    (lockedAngleDeg * Math.PI) / 180,
+  );
+  if (!sol) return { joints, warnings };
+  const nextJoints = {
+    ...joints,
+    J4: { ...joints.J4, motorAngleRad: sol.motorAngleRad },
+  };
+  const nextWarnings = {
+    ...warnings,
+    J4:
+      sol.clampedToLimit !== null
+        ? `J4 lock clamped to ${sol.clampedToLimit} limit (${((sol.outputAngleRad * 180) / Math.PI).toFixed(1)}°)`
+        : null,
+  };
+  return { joints: nextJoints, warnings: nextWarnings };
 }
 
 export const useAppStore = create<AppStore>((set, get) => ({
@@ -447,7 +465,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
   requestView: (preset) => set({ viewRequest: { preset, nonce: ++viewNonce } }),
   selectComponent: (selectedComponentId) => set({ selectedComponentId }),
   setCadLoading: () => set({ cadStatus: 'loading', cadError: null }),
-  setCadLoaded: (manifest, components, rootComponentIds, childrenByParent, partLocalBounds) =>
+  setCadLoaded: (manifest, components, rootComponentIds, childrenByParent) =>
     set({
       cadStatus: 'loaded',
       cadError: null,
@@ -455,10 +473,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
       components,
       rootComponentIds,
       childrenByParent,
-      partLocalBounds: partLocalBounds ?? {},
-      collisionAllowedPairs: [],
-      collisionRestBelowGroundIds: [],
-      collisionReport: EMPTY_COLLISION_REPORT,
+      ikEndEffector: null,
+      ikTargetWorld: null,
+      ikLastResult: null,
+      ikWarning: null,
+      ikTrajectory: null,
+      ikLastBranchKey: null,
+      j4OrientationLockEnabled: false,
+      ikPitchMode: 'auto',
       isDirty: false,
     }),
   setCadError: (cadError) => set({ cadStatus: 'error', cadError }),
@@ -507,11 +529,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => {
       const comp = s.components[id];
       if (!comp || comp.locked) return s;
+      const nextComponents = {
+        ...s.components,
+        [id]: { ...comp, localTransform: cloneTransform(transform) },
+      };
       return {
-        components: {
-          ...s.components,
-          [id]: { ...comp, localTransform: cloneTransform(transform) },
-        },
+        components: nextComponents,
+        ikTargetWorld: syncIkTargetToTcp(s, nextComponents, s.joints, s.transmissions),
+        ikLastResult: null,
         isDirty: markDirty ? true : s.isDirty,
       };
     }),
@@ -521,11 +546,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
       const comp = s.components[id];
       if (!comp || comp.locked) return s;
       const localTransform = worldToLocalTransform(comp.parentId, worldTransform, s.components);
+      const nextComponents = {
+        ...s.components,
+        [id]: { ...comp, localTransform },
+      };
       return {
-        components: {
-          ...s.components,
-          [id]: { ...comp, localTransform },
-        },
+        components: nextComponents,
+        ikTargetWorld: syncIkTargetToTcp(s, nextComponents, s.joints, s.transmissions),
+        ikLastResult: null,
         isDirty: true,
       };
     }),
@@ -534,11 +562,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => {
       const comp = s.components[id];
       if (!comp || comp.locked) return s;
+      const nextComponents = {
+        ...s.components,
+        [id]: { ...comp, localTransform: cloneTransform(comp.importedTransform) },
+      };
       return {
-        components: {
-          ...s.components,
-          [id]: { ...comp, localTransform: cloneTransform(comp.importedTransform) },
-        },
+        components: nextComponents,
+        ikTargetWorld: syncIkTargetToTcp(s, nextComponents, s.joints, s.transmissions),
+        ikLastResult: null,
         isDirty: true,
       };
     }),
@@ -551,7 +582,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
           ? comp
           : { ...comp, localTransform: cloneTransform(comp.importedTransform) };
       }
-      return { components: next, isDirty: true, statusMessage: 'Restored unlocked transforms to imported CAD positions.' };
+      return {
+        components: next,
+        ikTargetWorld: syncIkTargetToTcp(s, next, s.joints, s.transmissions),
+        ikLastResult: null,
+        isDirty: true,
+        statusMessage: 'Restored unlocked transforms to imported CAD positions.',
+      };
     }),
 
   reparentComponent: (id, newParentId) => {
@@ -584,6 +621,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       components: nextComponents,
       rootComponentIds: rootIds,
       childrenByParent,
+      ikTargetWorld: syncIkTargetToTcp(s, nextComponents, s.joints, s.transmissions),
+      ikLastResult: null,
       isDirty: true,
     });
     return { ok: true };
@@ -608,16 +647,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
 
     const nextComponents: Record<string, ComponentPlacement> = { ...s.components };
-    const nextBounds: Record<string, PartLocalBounds> = { ...s.partLocalBounds };
     for (const origId of subtreeIds) {
       const orig = s.components[origId];
       const newId = idMap[origId];
-      if (nextBounds[origId]) {
-        nextBounds[newId] = {
-          center: [...nextBounds[origId].center],
-          halfExtents: [...nextBounds[origId].halfExtents],
-        };
-      }
       const isRootOfCopy = origId === sourceId;
       const newParentId = isRootOfCopy ? orig.parentId : (orig.parentId ? idMap[orig.parentId] : null);
       const localTransform = cloneTransform(orig.localTransform);
@@ -642,7 +674,6 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const { rootIds, childrenByParent } = rebuildChildrenMap(nextComponents);
     set({
       components: nextComponents,
-      partLocalBounds: nextBounds,
       rootComponentIds: rootIds,
       childrenByParent,
       selectedComponentId: idMap[sourceId],
@@ -652,7 +683,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
     return idMap;
   },
 
-  addExtraComponent: (nodeId, name, parentId, sourceFileName, localBounds) =>
+  addExtraComponent: (nodeId, name, parentId, sourceFileName) =>
     set((s) => {
       const identity: LocalTransform = { position: [0, 0, 0], rotation: [0, 0, 0, 1] };
       const nextComponents: Record<string, ComponentPlacement> = {
@@ -670,13 +701,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
           locked: false,
         },
       };
-      const nextBounds = localBounds
-        ? { ...s.partLocalBounds, [nodeId]: localBounds }
-        : s.partLocalBounds;
       const { rootIds, childrenByParent } = rebuildChildrenMap(nextComponents);
       return {
         components: nextComponents,
-        partLocalBounds: nextBounds,
         rootComponentIds: rootIds,
         childrenByParent,
         selectedComponentId: nodeId,
@@ -711,6 +738,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
     const { rootIds, childrenByParent } = rebuildChildrenMap(nextComponents);
     const nextSelected =
       s.selectedComponentId && deleteSet.has(s.selectedComponentId) ? null : s.selectedComponentId;
+    const eeDeleted = Boolean(s.ikEndEffector && deleteSet.has(s.ikEndEffector.componentId));
+    const nextEe = eeDeleted
+      ? getDefaultEndEffector(nextComponents, s.joints, s.transmissions)
+      : s.ikEndEffector;
+    const nextTarget = eeDeleted
+      ? computeTcpWorld(nextComponents, s.joints, s.transmissions, nextEe)
+      : syncIkTargetToTcp(s, nextComponents, s.joints, s.transmissions);
 
     set({
       components: nextComponents,
@@ -718,6 +752,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       rootComponentIds: rootIds,
       childrenByParent,
       selectedComponentId: nextSelected,
+      ikEndEffector: nextEe,
+      ikTargetWorld: nextTarget,
+      ikLastResult: null,
       isDirty: true,
       statusMessage: `Deleted "${comp.name}" (${subtreeIds.length} node(s)).`,
     });
@@ -741,9 +778,17 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   applyDefaultRevAJointsIfUnconfigured: () =>
     set((s) => {
-      const defaults = createRevADefaultJoints(s.components);
+      const defaultTx = createCadDefaultTransmissions(s.components);
+      const defaults = createDefaultJointsForAssembly(s.components);
       if (Object.keys(defaults).length === 0) return s;
       let changed = false;
+      const nextTransmissions = { ...s.transmissions };
+      for (const [txId, txDef] of Object.entries(defaultTx)) {
+        if (!nextTransmissions[txId]) {
+          nextTransmissions[txId] = txDef;
+          changed = true;
+        }
+      }
       const nextJoints = { ...s.joints };
       for (const jid of JOINT_ORDER) {
         if (s.joints[jid].status === 'unconfigured' && defaults[jid]) {
@@ -752,14 +797,26 @@ export const useAppStore = create<AppStore>((set, get) => ({
         }
       }
       if (!changed) return s;
-      return { joints: nextJoints };
+      return {
+        joints: nextJoints,
+        transmissions: nextTransmissions,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, nextJoints, nextTransmissions),
+      };
     }),
 
   resetRevADefaultJoints: (targetId) => {
     set((s) => {
-      const defaults = createRevADefaultJoints(s.components);
+      const defaultTx = createCadDefaultTransmissions(s.components);
+      const defaults = createDefaultJointsForAssembly(s.components);
       const targets = targetId ? [targetId] : JOINT_ORDER;
       let changed = false;
+      const nextTransmissions = { ...s.transmissions };
+      for (const [txId, txDef] of Object.entries(defaultTx)) {
+        if (!nextTransmissions[txId]) {
+          nextTransmissions[txId] = txDef;
+          changed = true;
+        }
+      }
       const nextJoints = { ...s.joints };
       const nextRunning = { ...s.runningJoints };
       const nextWarnings = { ...s.jointWarnings };
@@ -774,42 +831,55 @@ export const useAppStore = create<AppStore>((set, get) => ({
       if (!changed) return s;
       return {
         joints: nextJoints,
+        transmissions: nextTransmissions,
         runningJoints: nextRunning,
         jointWarnings: nextWarnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, nextJoints, nextTransmissions),
+        ikLastResult: null,
+        ikWarning: null,
+        ikTrajectory: null,
+        ikLastBranchKey: null,
         isDirty: true,
         statusMessage: targetId
-          ? `Reset ${targetId} to verified CAD centreline.`
-          : 'Reset J1 & J2 to verified CAD centrelines.',
+          ? `Reset ${targetId} to CAD centreline.`
+          : 'Reset configured joints to CAD centrelines.',
       };
     });
-    get().recomputeCollisionBaseline();
   },
 
   updateJointConfig: (id, patch) => {
     set((s) => {
       const nextJoint: JointDef = { ...s.joints[id], ...patch, id };
+      const nextJoints = { ...s.joints, [id]: nextJoint };
       const stillConfigured = isJointConfigured(nextJoint, s.transmissions);
       return {
-        joints: { ...s.joints, [id]: nextJoint },
+        joints: nextJoints,
         runningJoints: stillConfigured
           ? s.runningJoints
           : { ...s.runningJoints, [id]: false },
         jointWarnings: { ...s.jointWarnings, [id]: null },
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, nextJoints, s.transmissions),
+        ikLastResult: null,
         isDirty: true,
       };
     });
-    get().recomputeCollisionBaseline();
   },
 
   upsertTransmission: (tx) =>
-    set((s) => ({
-      transmissions: { ...s.transmissions, [tx.id]: tx },
-      isDirty: true,
-    })),
+    set((s) => {
+      const nextTransmissions = { ...s.transmissions, [tx.id]: tx };
+      return {
+        transmissions: nextTransmissions,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, s.joints, nextTransmissions),
+        ikLastResult: null,
+        isDirty: true,
+      };
+    }),
 
-  setJointMotorAngleRad: (id, angleRad, options) =>
+  setJointMotorAngleRad: (id, angleRad) =>
     set((s) => {
       if (!Number.isFinite(angleRad)) return s;
+      if (s.j4OrientationLockEnabled && id === 'J4') return s;
       const joint = s.joints[id];
       const tx = joint.transmissionId ? s.transmissions[joint.transmissionId] : undefined;
       if (!isJointConfigured(joint, s.transmissions) || !tx) return s;
@@ -826,24 +896,29 @@ export const useAppStore = create<AppStore>((set, get) => ({
         });
         warning = `Clamped to ${computed.clampedToLimit} limit (${((computed.outputAngleRad * 180) / Math.PI).toFixed(1)}°)`;
       }
-      const nextJoints = { ...s.joints, [id]: { ...joint, motorAngleRad: finalMotorAngle } };
-      const colCheck = checkCandidateJoints(s, nextJoints, options?.allowCollision ?? false);
-      if (colCheck.blocked) {
-        return {
-          collisionReport: colCheck.report,
-          jointWarnings: { ...s.jointWarnings, [id]: 'Blocked: collision detected' },
-        };
-      }
+      const baseJoints = { ...s.joints, [id]: { ...joint, motorAngleRad: finalMotorAngle } };
+      const baseWarnings = { ...s.jointWarnings, [id]: warning };
+      const locked = applyJ4LockIfEnabled(
+        s.components,
+        baseJoints,
+        s.transmissions,
+        baseWarnings,
+        s.j4OrientationLockEnabled,
+        s.j4LockedAngleDeg,
+      );
       return {
-        joints: nextJoints,
-        collisionReport: colCheck.report,
-        jointWarnings: { ...s.jointWarnings, [id]: warning },
+        joints: locked.joints,
+        jointWarnings: locked.warnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        ikLastResult: null,
+        ikTrajectory: null,
       };
     }),
 
-  setJointOutputAngleRad: (id, outputAngleRad, options) =>
+  setJointOutputAngleRad: (id, outputAngleRad) =>
     set((s) => {
       if (!Number.isFinite(outputAngleRad)) return s;
+      if (s.j4OrientationLockEnabled && id === 'J4') return s;
       const joint = s.joints[id];
       const tx = joint.transmissionId ? s.transmissions[joint.transmissionId] : undefined;
       if (!isJointConfigured(joint, s.transmissions) || !tx) return s;
@@ -866,18 +941,22 @@ export const useAppStore = create<AppStore>((set, get) => ({
         zeroOffsetRad: joint.zeroOffset,
       });
 
-      const nextJoints = { ...s.joints, [id]: { ...joint, motorAngleRad } };
-      const colCheck = checkCandidateJoints(s, nextJoints, options?.allowCollision ?? false);
-      if (colCheck.blocked) {
-        return {
-          collisionReport: colCheck.report,
-          jointWarnings: { ...s.jointWarnings, [id]: 'Blocked: collision detected' },
-        };
-      }
+      const baseJoints = { ...s.joints, [id]: { ...joint, motorAngleRad } };
+      const baseWarnings = { ...s.jointWarnings, [id]: warning };
+      const locked = applyJ4LockIfEnabled(
+        s.components,
+        baseJoints,
+        s.transmissions,
+        baseWarnings,
+        s.j4OrientationLockEnabled,
+        s.j4LockedAngleDeg,
+      );
       return {
-        joints: nextJoints,
-        collisionReport: colCheck.report,
-        jointWarnings: { ...s.jointWarnings, [id]: warning },
+        joints: locked.joints,
+        jointWarnings: locked.warnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        ikLastResult: null,
+        ikTrajectory: null,
       };
     }),
 
@@ -891,6 +970,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
 
   setJointRunning: (id, running) =>
     set((s) => {
+      if (running && s.j4OrientationLockEnabled && id === 'J4') return s;
       const joint = s.joints[id];
       if (running && !isJointConfigured(joint, s.transmissions)) return s;
       const nextVel =
@@ -904,6 +984,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
             : { ...s.joints, [id]: { ...joint, motorVelocityRadPerSec: nextVel } },
         runningJoints: { ...s.runningJoints, [id]: running },
         jointWarnings: running ? { ...s.jointWarnings, [id]: null } : s.jointWarnings,
+        ikTrajectory: running ? null : s.ikTrajectory,
       };
     }),
 
@@ -917,65 +998,96 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }),
 
   stopAllJoints: () =>
-    set({ runningJoints: { J1: false, J2: false, J3: false, J4: false } }),
+    set({
+      runningJoints: { J1: false, J2: false, J3: false, J4: false },
+      ikTrajectory: null,
+    }),
 
-  homeAllJoints: () => {
+  homeAllJoints: () =>
     set((s) => {
-      const nextJoints = { ...s.joints };
+      const baseJoints = { ...s.joints };
       for (const jid of JOINT_ORDER) {
-        nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: 0 };
+        baseJoints[jid] = { ...baseJoints[jid], motorAngleRad: 0 };
       }
-      return {
-        joints: nextJoints,
-        runningJoints: { J1: false, J2: false, J3: false, J4: false },
-        jointWarnings: { J1: null, J2: null, J3: null, J4: null },
+      const baseWarnings: Record<JointId, string | null> = {
+        J1: null,
+        J2: null,
+        J3: null,
+        J4: null,
       };
-    });
-    get().evaluateCurrentCollisions();
-  },
+      const locked = applyJ4LockIfEnabled(
+        s.components,
+        baseJoints,
+        s.transmissions,
+        baseWarnings,
+        s.j4OrientationLockEnabled,
+        s.j4LockedAngleDeg,
+      );
+      return {
+        joints: locked.joints,
+        runningJoints: { J1: false, J2: false, J3: false, J4: false },
+        jointWarnings: locked.warnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        ikLastResult: null,
+        ikWarning: null,
+        ikTrajectory: null,
+        ikLastBranchKey: null,
+      };
+    }),
 
   stepSimulation: (dtSec) =>
     set((s) => {
       let changed = false;
-      const nextJoints = { ...s.joints };
+      const baseJoints = { ...s.joints };
       const nextRunning = { ...s.runningJoints };
-      const nextWarnings = { ...s.jointWarnings };
-      const steppedIds: JointId[] = [];
+      const baseWarnings = { ...s.jointWarnings };
 
       for (const jid of JOINT_ORDER) {
         if (!s.runningJoints[jid]) continue;
+        if (s.j4OrientationLockEnabled && jid === 'J4') {
+          nextRunning.J4 = false;
+          continue;
+        }
         const step = stepJointMotor(s.joints[jid], s.transmissions, true, dtSec);
         changed = true;
-        steppedIds.push(jid);
-        nextJoints[jid] = { ...s.joints[jid], motorAngleRad: step.motorAngleRad };
+        baseJoints[jid] = { ...s.joints[jid], motorAngleRad: step.motorAngleRad };
         nextRunning[jid] = step.isRunning;
-        if (step.limitWarning) nextWarnings[jid] = step.limitWarning;
+        if (step.limitWarning) baseWarnings[jid] = step.limitWarning;
       }
 
       if (!changed) return s;
 
-      const colCheck = checkCandidateJoints(s, nextJoints, false);
-      if (colCheck.blocked) {
-        const stoppedWarnings = { ...s.jointWarnings };
-        for (const jid of steppedIds) {
-          stoppedWarnings[jid] = 'Stopped: collision detected';
-        }
-        return {
-          runningJoints: { J1: false, J2: false, J3: false, J4: false },
-          jointWarnings: stoppedWarnings,
-          collisionReport: colCheck.report,
-        };
-      }
-
+      const locked = applyJ4LockIfEnabled(
+        s.components,
+        baseJoints,
+        s.transmissions,
+        baseWarnings,
+        s.j4OrientationLockEnabled,
+        s.j4LockedAngleDeg,
+      );
       return {
-        joints: nextJoints,
+        joints: locked.joints,
         runningJoints: nextRunning,
-        jointWarnings: nextWarnings,
-        collisionReport: colCheck.report,
+        jointWarnings: locked.warnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        ikLastResult: null,
       };
     }),
 
-  setMotionTab: (motionTab) => set({ motionTab }),
+  setMotionTab: (motionTab) =>
+    set((s) => {
+      if (motionTab !== 'ik') return { motionTab };
+      let ee = s.ikEndEffector;
+      if (!ee || !s.components[ee.componentId]) {
+        ee = getDefaultEndEffector(s.components, s.joints, s.transmissions);
+      }
+      const targetWorld = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
+      return {
+        motionTab,
+        ikEndEffector: ee,
+        ikTargetWorld: targetWorld ?? s.ikTargetWorld,
+      };
+    }),
 
   initDefaultIkEndEffector: () => {
     const s = get();
@@ -984,21 +1096,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ee = getDefaultEndEffector(s.components, s.joints, s.transmissions);
     }
     if (!ee) {
-      set({ ikEndEffector: null });
+      set({ ikEndEffector: null, ikTargetWorld: null });
       return;
     }
-    let nextTarget = s.ikTargetWorld;
-    if (!nextTarget) {
-      const fk = computeForwardKinematics(s.components, s.joints, s.transmissions);
-      const pose = computeEndEffectorWorldPose(s.components, fk.effectiveLocalTransforms, ee);
-      nextTarget = pose ? [...pose.position] : null;
-    }
+    const nextTarget = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
     set({ ikEndEffector: ee, ikTargetWorld: nextTarget });
   },
 
   setIkEnabled: (enabled) => {
     if (!enabled) {
-      set({ ikEnabled: false });
+      set({ ikEnabled: false, ikTrajectory: null });
       return;
     }
     const s = get();
@@ -1018,16 +1125,96 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ikEndEffector: ee,
       ikTargetWorld: targetWorld,
       ikLastResult: null,
+      ikWarning: null,
+      ikTrajectory: null,
       runningJoints: { J1: false, J2: false, J3: false, J4: false },
     });
   },
 
-  setIkLiveSolve: (ikLiveSolve) => set({ ikLiveSolve }),
+  setIkLiveSolve: (ikLiveSolve) =>
+    set((s) => ({
+      ikLiveSolve,
+      ikTargetWorld: ikLiveSolve
+        ? syncIkTargetToTcp(s, s.components, s.joints, s.transmissions)
+        : s.ikTargetWorld,
+    })),
 
-  setIkSolverMode: (ikSolverMode) => set({ ikSolverMode, ikLastResult: null }),
+  setIkSolverMode: (ikSolverMode) =>
+    set({ ikSolverMode, ikLastResult: null, ikWarning: null, ikTrajectory: null }),
+
+  setJ4OrientationLock: (enabled, angleDeg, options) => {
+    const s = get();
+    const nextAngleDeg =
+      angleDeg !== undefined && Number.isFinite(angleDeg)
+        ? Math.max(-180, Math.min(180, angleDeg))
+        : s.j4LockedAngleDeg;
+
+    if (!enabled) {
+      set({
+        j4OrientationLockEnabled: false,
+        j4LockedAngleDeg: nextAngleDeg,
+        ikPitchMode: 'auto',
+        ikTargetPitchDeg: nextAngleDeg,
+      });
+      return;
+    }
+
+    set({
+      j4OrientationLockEnabled: true,
+      j4LockedAngleDeg: nextAngleDeg,
+      ikPitchMode: 'fixed',
+      ikTargetPitchDeg: nextAngleDeg,
+      runningJoints: { ...s.runningJoints, J4: false },
+    });
+
+    const cur = get();
+    if (cur.motionTab === 'ik' && cur.ikTargetWorld && cur.ikEndEffector) {
+      cur.solveIkToTarget(cur.ikTargetWorld, {
+        multiStart: false,
+        animate: options?.animate ?? false,
+      });
+      return;
+    }
+
+    const locked = applyJ4LockIfEnabled(
+      cur.components,
+      cur.joints,
+      cur.transmissions,
+      cur.jointWarnings,
+      true,
+      nextAngleDeg,
+    );
+    set({
+      joints: locked.joints,
+      jointWarnings: locked.warnings,
+      ikTargetWorld: syncIkTargetToTcp(cur, cur.components, locked.joints, cur.transmissions),
+      ikLastResult: null,
+      ikTrajectory: null,
+    });
+  },
+
+  lockJ4ToCurrentAngle: () => {
+    const s = get();
+    const rad = computeJ4GroundPitchRad(s.components, s.joints, s.transmissions);
+    if (rad === null) return;
+    const deg = Math.round(((rad * 180) / Math.PI) * 10) / 10;
+    get().setJ4OrientationLock(true, deg);
+  },
+
+  setIkPitchMode: (ikPitchMode) => {
+    get().setJ4OrientationLock(ikPitchMode === 'fixed');
+  },
+
+  setIkTargetPitchDeg: (deg, options) => {
+    if (!Number.isFinite(deg)) return;
+    get().setJ4OrientationLock(true, deg, { animate: options?.animate ?? false });
+  },
 
   setIkBranchPreference: (ikBranchPreference) => {
-    set({ ikBranchPreference });
+    set((s) => ({
+      ikBranchPreference,
+      ikLastBranchKey: ikBranchPreference === 'auto' ? null : s.ikLastBranchKey,
+    }));
     const s = get();
     if (s.ikTargetWorld && s.ikEndEffector) {
       get().solveIkToTarget(s.ikTargetWorld, { multiStart: false });
@@ -1049,6 +1236,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       },
       ikTargetWorld: targetWorld,
       ikLastResult: null,
+      ikWarning: null,
+      ikTrajectory: null,
+      ikLastBranchKey: null,
     });
   },
 
@@ -1062,7 +1252,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
       s.ikEndEffector,
     );
     if (!pose) return;
-    set({ ikTargetWorld: [...pose.position], ikLastResult: null });
+    set({
+      ikTargetWorld: [...pose.position],
+      ikLastResult: null,
+      ikWarning: null,
+      ikTrajectory: null,
+    });
   },
 
   setIkTargetWorld: (pos, options) => {
@@ -1071,7 +1266,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({ ikTargetWorld: safePos });
     const shouldSolve = options?.solve ?? get().ikLiveSolve;
     if (shouldSolve) {
-      get().solveIkToTarget(safePos, { multiStart: options?.multiStart ?? false });
+      get().solveIkToTarget(safePos, {
+        multiStart: options?.multiStart ?? false,
+        snapToAchieved: options?.snapToAchieved ?? true,
+        isLiveDrag: options?.isLiveDrag ?? false,
+        animate: options?.animate ?? false,
+      });
     }
   },
 
@@ -1084,142 +1284,181 @@ export const useAppStore = create<AppStore>((set, get) => ({
         : getDefaultEndEffector(s.components, s.joints, s.transmissions);
     if (!target || !ee) return null;
 
-    const drivingIds = getDrivingJointIds(
-      ee.componentId,
-      s.components,
-      s.joints,
-      s.transmissions,
-    );
-    const useAnalytical2Dof =
-      s.ikSolverMode === 'analytical_2dof' &&
-      drivingIds.length === 2 &&
-      drivingIds[0] === 'J1' &&
-      drivingIds[1] === 'J2';
+    const snapToAchieved = options?.snapToAchieved ?? true;
+    const isLiveDrag = options?.isLiveDrag ?? false;
+    const animate = options?.animate ?? false;
 
-    const result = useAnalytical2Dof
-      ? solveAnalytical2DofIk({
-          placements: s.components,
-          joints: s.joints,
-          transmissions: s.transmissions,
-          endEffector: ee,
-          targetPositionWorld: target,
-          options: { branchPreference: s.ikBranchPreference },
-        })
-      : solveInverseKinematics({
-          placements: s.components,
-          joints: s.joints,
-          transmissions: s.transmissions,
-          endEffector: ee,
-          targetPositionWorld: target,
-          options: { multiStart: options?.multiStart ?? false },
-        });
+    const plan = planSmoothIkMotion({
+      placements: s.components,
+      joints: s.joints,
+      transmissions: s.transmissions,
+      endEffector: ee,
+      targetPositionWorld: target,
+      solverMode: s.ikSolverMode,
+      pitchMode: s.ikPitchMode,
+      targetPitchRad: (s.ikTargetPitchDeg * Math.PI) / 180,
+      branchPreference: s.ikBranchPreference,
+      preferredBranchKey: s.ikLastBranchKey,
+      isLiveDrag,
+      j4LockEnabled: s.j4OrientationLockEnabled,
+      j4LockedAngleDeg: s.j4LockedAngleDeg,
+    });
 
-    const nextJoints = { ...s.joints };
-    const nextWarnings = { ...s.jointWarnings };
-    for (const jid of result.activeJointIds) {
-      const solvedMotor = result.solvedMotorAnglesRad[jid];
-      if (solvedMotor !== undefined && Number.isFinite(solvedMotor)) {
-        nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: solvedMotor };
-      }
-      if (result.clampedJointIds.includes(jid)) {
-        const outDeg = ((result.solvedOutputAnglesRad[jid] ?? 0) * 180) / Math.PI;
-        nextWarnings[jid] = `IK clamped to limit (${outDeg.toFixed(1)}°)`;
-      } else {
-        nextWarnings[jid] = null;
+    if (plan.blocked) {
+      const nextTargetWorld: Vec3 | null =
+        snapToAchieved && plan.result.status !== 'invalid_end_effector'
+          ? [...plan.result.achievedPositionWorld]
+          : s.ikTargetWorld;
+      set({
+        ikEndEffector: ee,
+        ikTargetWorld: nextTargetWorld,
+        ikLastResult: plan.result,
+        ikWarning: plan.warning,
+        ikTrajectory: null,
+        ikLastBranchKey: s.ikLastBranchKey,
+        runningJoints: { J1: false, J2: false, J3: false, J4: false },
+      });
+      return plan.result;
+    }
+
+    const startMotors: Partial<Record<JointId, number>> = {};
+    let maxOutDelta = 0;
+    for (const jid of plan.result.activeJointIds) {
+      const j = s.joints[jid];
+      startMotors[jid] = j.motorAngleRad;
+      const finalM = plan.finalMotorAnglesRad?.[jid];
+      const tx = j.transmissionId ? s.transmissions[j.transmissionId] : undefined;
+      if (finalM !== undefined && tx) {
+        const dOut = Math.abs(finalM - j.motorAngleRad) / tx.ratio;
+        if (dOut > maxOutDelta) maxOutDelta = dOut;
       }
     }
 
-    const colCheck = checkCandidateJoints(s, nextJoints, false);
-    if (colCheck.blocked) {
-      const top = colCheck.report.contacts[0];
-      const msg = top
-        ? `Blocked by collision: ${top.componentAName} ↔ ${top.componentBName} (${(top.penetrationM * 1000).toFixed(1)} mm).`
-        : 'Blocked by collision.';
-      const blockedResult: IkSolveResult = {
-        ...result,
-        reachable: false,
-        message: msg,
-      };
+    const nextTargetWorld: Vec3 | null = snapToAchieved
+      ? [...plan.result.achievedPositionWorld]
+      : s.ikTargetWorld;
+
+    const shouldAnimate =
+      animate &&
+      plan.motorWaypoints.length > 1 &&
+      maxOutDelta > (3 * Math.PI) / 180;
+
+    if (shouldAnimate) {
       set({
         ikEndEffector: ee,
+        ikTargetWorld: nextTargetWorld,
+        ikLastResult: plan.result,
+        ikWarning: null,
+        ikTrajectory: {
+          activeJointIds: [...plan.result.activeJointIds],
+          waypoints: [startMotors, ...plan.motorWaypoints],
+          segmentIndex: 0,
+          segmentProgress: 0,
+          maxOutputSpeedRadPerSec: Math.PI / 2,
+        },
+        ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
         runningJoints: { J1: false, J2: false, J3: false, J4: false },
-        collisionReport: colCheck.report,
-        ikLastResult: blockedResult,
       });
-      return blockedResult;
+      return plan.result;
+    }
+
+    const nextJoints = { ...s.joints };
+    const nextWarnings = { ...s.jointWarnings };
+    for (const jid of plan.result.activeJointIds) {
+      const solvedMotor = plan.finalMotorAnglesRad?.[jid];
+      if (solvedMotor !== undefined && Number.isFinite(solvedMotor)) {
+        nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: solvedMotor };
+      }
+      nextWarnings[jid] = null;
     }
 
     set({
       ikEndEffector: ee,
+      ikTargetWorld: nextTargetWorld,
       joints: nextJoints,
       jointWarnings: nextWarnings,
       runningJoints: { J1: false, J2: false, J3: false, J4: false },
-      collisionReport: colCheck.report,
-      ikLastResult: result,
+      ikLastResult: plan.result,
+      ikWarning: null,
+      ikTrajectory: null,
+      ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
     });
-    return result;
+    return plan.result;
   },
 
-  setCollisionEnabled: (collisionEnabled) => {
-    set({ collisionEnabled });
-    if (!collisionEnabled) {
-      set({ collisionReport: EMPTY_COLLISION_REPORT });
-    } else {
-      get().evaluateCurrentCollisions();
-    }
-  },
+  stepIkTrajectory: (dtSec) =>
+    set((s) => {
+      const traj = s.ikTrajectory;
+      if (!traj || traj.waypoints.length < 2) {
+        return traj ? { ikTrajectory: null } : s;
+      }
 
-  setCollisionBehavior: (collisionBehavior) => {
-    set({ collisionBehavior });
-    get().evaluateCurrentCollisions();
-  },
+      let rem = Math.min(Math.max(dtSec, 0), 0.05);
+      let segIdx = traj.segmentIndex;
+      let segProg = traj.segmentProgress;
+      const lastSeg = traj.waypoints.length - 2;
 
-  setCollisionCheckGround: (collisionCheckGround) => {
-    set({ collisionCheckGround });
-    get().evaluateCurrentCollisions();
-  },
+      while (rem > 0 && segIdx <= lastSeg) {
+        const wA = traj.waypoints[segIdx];
+        const wB = traj.waypoints[segIdx + 1];
+        let maxOutDiff = 0;
+        for (const jid of traj.activeJointIds) {
+          const j = s.joints[jid];
+          const tx = j.transmissionId ? s.transmissions[j.transmissionId] : undefined;
+          const ratio = tx ? tx.ratio : 1;
+          const d = Math.abs((wB[jid] ?? 0) - (wA[jid] ?? 0)) / ratio;
+          if (d > maxOutDiff) maxOutDiff = d;
+        }
+        const segDur = Math.max(maxOutDiff / traj.maxOutputSpeedRadPerSec, 0.001);
+        const segRemTime = (1 - segProg) * segDur;
+        if (rem >= segRemTime) {
+          rem -= segRemTime;
+          segIdx++;
+          segProg = 0;
+        } else {
+          segProg += rem / segDur;
+          rem = 0;
+        }
+      }
 
-  recomputeCollisionBaseline: () => {
-    const s = get();
-    if (Object.keys(s.partLocalBounds).length === 0 || Object.keys(s.components).length === 0) {
-      set({
-        collisionAllowedPairs: [],
-        collisionRestBelowGroundIds: [],
-        collisionReport: EMPTY_COLLISION_REPORT,
-      });
-      return;
-    }
-    const baseline = buildCollisionBaseline(
-      s.components,
-      s.partLocalBounds,
-      s.joints,
-      s.transmissions,
-    );
-    set({
-      collisionAllowedPairs: Array.from(baseline.allowedPairs),
-      collisionRestBelowGroundIds: Array.from(baseline.restBelowGroundIds),
-    });
-    get().evaluateCurrentCollisions();
-  },
+      const nextJoints = { ...s.joints };
+      if (segIdx > lastSeg) {
+        const finalWp = traj.waypoints[traj.waypoints.length - 1];
+        for (const jid of traj.activeJointIds) {
+          const m = finalWp[jid];
+          if (m !== undefined && Number.isFinite(m)) {
+            nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: m };
+          }
+        }
+        return {
+          joints: nextJoints,
+          ikTrajectory: null,
+        };
+      }
 
-  evaluateCurrentCollisions: () => {
-    const s = get();
-    if (!s.collisionEnabled || Object.keys(s.partLocalBounds).length === 0) {
-      set({ collisionReport: EMPTY_COLLISION_REPORT });
-      return EMPTY_COLLISION_REPORT;
-    }
-    const report = detectCollisions({
-      placements: s.components,
-      localBounds: s.partLocalBounds,
-      joints: s.joints,
-      transmissions: s.transmissions,
-      allowedPairs: new Set(s.collisionAllowedPairs),
-      restBelowGroundIds: new Set(s.collisionRestBelowGroundIds),
-      checkGroundPlane: s.collisionCheckGround,
-    });
-    set({ collisionReport: report });
-    return report;
-  },
+      const wA = traj.waypoints[segIdx];
+      const wB = traj.waypoints[segIdx + 1];
+      for (const jid of traj.activeJointIds) {
+        const mA = wA[jid] ?? nextJoints[jid].motorAngleRad;
+        const mB = wB[jid] ?? mA;
+        nextJoints[jid] = {
+          ...nextJoints[jid],
+          motorAngleRad: mA + (mB - mA) * segProg,
+        };
+      }
+
+      return {
+        joints: nextJoints,
+        ikTrajectory: {
+          ...traj,
+          segmentIndex: segIdx,
+          segmentProgress: segProg,
+        },
+      };
+    }),
+
+  cancelIkTrajectory: () => set({ ikTrajectory: null }),
+  clearIkWarning: () => set({ ikWarning: null }),
 
   setHardwarePanelOpen: (hardwarePanelOpen) => set({ hardwarePanelOpen }),
   setHardwareState: (hardwareState, error = null) =>
@@ -1262,9 +1501,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
     }
 
     if (s.hardwareEncoderSide === 'motor') {
-      get().setJointMotorAngleRad(targetId, angleRad, { allowCollision: true });
+      get().setJointMotorAngleRad(targetId, angleRad);
     } else {
-      get().setJointOutputAngleRad(targetId, angleRad, { allowCollision: true });
+      get().setJointOutputAngleRad(targetId, angleRad);
     }
   },
 
@@ -1347,6 +1586,10 @@ export const useAppStore = create<AppStore>((set, get) => ({
       s.joints,
       s.transmissions,
     );
+    const nextEe =
+      s.ikEndEffector && applied.placements[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(applied.placements, applied.joints, applied.transmissions);
     set({
       components: applied.placements,
       rootComponentIds: applied.rootIds,
@@ -1354,6 +1597,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
       relationships: applied.relationships,
       joints: applied.joints,
       transmissions: applied.transmissions,
+      ikEndEffector: nextEe,
+      ikTargetWorld: computeTcpWorld(
+        applied.placements,
+        applied.joints,
+        applied.transmissions,
+        nextEe,
+      ),
+      ikLastResult: null,
       activeConfigId: config.id,
       activeConfigName: config.name,
       isDirty: false,
@@ -1367,14 +1618,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
           ? `Loaded "${config.name}" (${applied.skippedIds.length} external item(s) skipped).`
           : `Loaded configuration "${config.name}".`,
     });
-    get().recomputeCollisionBaseline();
     return { applied: true, duplicatesToMount: applied.duplicatesToMount };
   },
 
   confirmApplyPendingConfig: () => {
     const s = get();
     if (!s.pendingConfigApply || !s.manifest) return [];
-    const { config } = s.pendingConfigApply;
+    const { config, report } = s.pendingConfigApply;
+    const hadRevMismatch = report.revisionMismatches.length > 0;
     const applied = applyConfigurationToManifest(
       config,
       s.manifest,
@@ -1388,6 +1639,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       relationships: applied.relationships,
       joints: applied.joints,
       transmissions: applied.transmissions,
+      ikLastResult: null,
       activeConfigId: config.id,
       activeConfigName: config.name,
       isDirty: false,
@@ -1396,9 +1648,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
         s.selectedComponentId && applied.placements[s.selectedComponentId]
           ? s.selectedComponentId
           : null,
-      statusMessage: `Applied "${config.name}" partially (${applied.skippedIds.length} skipped).`,
+      statusMessage:
+        `Applied "${config.name}" partially (${applied.skippedIds.length} skipped).` +
+        (hadRevMismatch ? ' Click "Reset CAD Axes" if joint pivots shifted across revisions.' : ''),
     });
-    get().recomputeCollisionBaseline();
+    get().applyDefaultRevAJointsIfUnconfigured();
+    get().initDefaultIkEndEffector();
     return applied.duplicatesToMount;
   },
 

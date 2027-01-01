@@ -10,6 +10,11 @@ import { getSceneManager } from '../scene/sceneBridge';
 import { useAppStore } from '../state/useAppStore';
 import type { AssemblyRelationship, RelationshipType, Vec3 } from '../core/types';
 import { ConfirmDialog } from './ConfirmDialog';
+import { IconClose, IconEye, IconEyeOff, IconLock, IconUnlock } from './Icons';
+
+interface PropertiesPanelProps {
+  onClose?: () => void;
+}
 
 function round2(n: number): string {
   const r = Math.abs(n) < 1e-4 ? 0 : n;
@@ -95,7 +100,7 @@ function Vec3Inputs({ values, step, disabled, onCommit }: Vec3InputsProps) {
   );
 }
 
-export function PropertiesPanel() {
+export function PropertiesPanel({ onClose }: PropertiesPanelProps) {
   const selectedId = useAppStore((s) => s.selectedComponentId);
   const components = useAppStore((s) => s.components);
   const rootIds = useAppStore((s) => s.rootComponentIds);
@@ -156,15 +161,22 @@ export function PropertiesPanel() {
   if (!comp) {
     return (
       <aside className="panel panel-right">
-        <div className="panel-header">Properties</div>
+        <div className="panel-header">
+          <span className="panel-header-title">Inspector</span>
+          {onClose && (
+            <button
+              type="button"
+              className="panel-close-btn"
+              onClick={onClose}
+              title="Collapse Inspector (])"
+              aria-label="Collapse Inspector"
+            >
+              <IconClose size={12} />
+            </button>
+          )}
+        </div>
         <div className="panel-body">
-          <div className="empty-state">
-            <p className="empty-title">No component selected</p>
-            <p className="empty-note">
-              Click a part in the 3D viewport or select a node in the Assembly Explorer to edit its
-              placement, parent, or relationships.
-            </p>
-          </div>
+          <div className="empty-inline">Select a component in the viewport or assembly tree.</div>
         </div>
       </aside>
     );
@@ -256,7 +268,20 @@ export function PropertiesPanel() {
 
   return (
     <aside className="panel panel-right">
-      <div className="panel-header">Properties</div>
+      <div className="panel-header">
+        <span className="panel-header-title">Inspector</span>
+        {onClose && (
+          <button
+            type="button"
+            className="panel-close-btn"
+            onClick={onClose}
+            title="Collapse Inspector (])"
+            aria-label="Collapse Inspector"
+          >
+            <IconClose size={12} />
+          </button>
+        )}
+      </div>
       <div className="panel-body props-body">
         <div className="prop-section">
           <div className="prop-section-title">Identity</div>
@@ -324,7 +349,7 @@ export function PropertiesPanel() {
 
         <div className="prop-section">
           <div className="prop-section-header">
-            <span className="prop-section-title">Placement (Layer 2)</span>
+            <span className="prop-section-title">Transform</span>
             <div className="mini-toggle">
               <button
                 type="button"
@@ -338,7 +363,7 @@ export function PropertiesPanel() {
                 className={transformSpace === 'world' ? 'active' : ''}
                 onClick={() => setTransformSpace('world')}
               >
-                Global
+                World
               </button>
             </div>
           </div>
@@ -365,26 +390,28 @@ export function PropertiesPanel() {
             disabled={comp.locked || !modified}
             onClick={() => resetComponentTransform(comp.id)}
           >
-            Reset to Imported{modified ? ' •' : ''}
+            Reset to CAD{modified ? ' •' : ''}
           </button>
         </div>
 
         <div className="prop-section">
-          <div className="prop-section-title">State & Actions</div>
-          <div className="prop-btn-row">
+          <div className="prop-section-title">Component</div>
+          <div className="prop-btn-grid-2">
             <button
               type="button"
-              className={`btn-secondary btn-xs${!comp.visible ? ' btn-warn-active' : ''}`}
+              className={`btn-secondary btn-xs btn-icon-label${!comp.visible ? ' btn-warn-active' : ''}`}
               onClick={() => setComponentVisibility(comp.id, !comp.visible)}
             >
-              {comp.visible ? 'Visible' : 'Hidden'}
+              {comp.visible ? <IconEye size={12} /> : <IconEyeOff size={12} />}
+              <span>{comp.visible ? 'Visible' : 'Hidden'}</span>
             </button>
             <button
               type="button"
-              className={`btn-secondary btn-xs${comp.locked ? ' btn-warn-active' : ''}`}
+              className={`btn-secondary btn-xs btn-icon-label${comp.locked ? ' btn-warn-active' : ''}`}
               onClick={() => setComponentLocked(comp.id, !comp.locked)}
             >
-              {comp.locked ? 'Locked' : 'Unlocked'}
+              {comp.locked ? <IconLock size={12} /> : <IconUnlock size={12} />}
+              <span>{comp.locked ? 'Locked' : 'Unlocked'}</span>
             </button>
             <button
               type="button"
@@ -407,17 +434,14 @@ export function PropertiesPanel() {
 
         <div className="prop-section">
           <div className="prop-section-header">
-            <span className="prop-section-title">Relationships (Layer 3)</span>
+            <span className="prop-section-title">Relationships</span>
             <button type="button" className="btn-secondary btn-xs" onClick={openNewRelForm}>
               + Add
             </button>
           </div>
-          <div className="prop-hint">
-            Placement edits (Layer 2) never overwrite relationships (Layer 3).
-          </div>
 
           {relatedRels.length === 0 && !relFormOpen && (
-            <div className="prop-note">No relationships defined for this component.</div>
+            <div className="prop-note">No relationships defined.</div>
           )}
 
           {relatedRels.map((rel) => {
@@ -515,7 +539,7 @@ export function PropertiesPanel() {
         </div>
 
         <div className="prop-section">
-          <div className="prop-section-title">Joint (Layer 4)</div>
+          <div className="prop-section-title">Linked Joints</div>
           {(() => {
             const linked = Object.values(joints).filter(
               (j) =>

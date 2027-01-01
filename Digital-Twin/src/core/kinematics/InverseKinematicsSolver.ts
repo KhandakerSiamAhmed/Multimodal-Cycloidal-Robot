@@ -44,6 +44,8 @@ const DEFAULT_POSITION_TOLERANCE_M = 0.0005; // 0.5 mm
 const DEFAULT_DAMPING_LAMBDA = 0.015;
 const DEFAULT_MAX_STEP_RAD = 0.35;
 const LIMIT_EPS_RAD = 1e-4;
+const PREFERRED_REV_C_EE_ID = 'current_assembly/gripper_holder/gripper_mg_996_r';
+const PREFERRED_REV_B_EE_ID = 'current_assembly/servo_horn';
 const PREFERRED_REV_A_EE_ID = 'current_assembly/shoulder_assembly/2020';
 
 function dist3(a: Vec3, b: Vec3): number {
@@ -99,9 +101,10 @@ export function getDrivingJointIds(
 
 /**
  * Returns the default end-effector without fabricating any link dimensions or offsets.
- * Prefers `current_assembly/shoulder_assembly/2020` when present and driven; otherwise
- * picks the driven component of the furthest configured joint (`J4` -> `J1`) with the
- * largest world distance from that joint's origin.
+ * Prefers `current_assembly/gripper_holder/gripper_mg_996_r` (rev_C 4-DOF with non-zero
+ * J4->TCP lever arm) when present and driven; otherwise `current_assembly/servo_horn`
+ * (rev_B); otherwise scans `J4` -> `J3`; otherwise `current_assembly/shoulder_assembly/2020`
+ * (rev_A); otherwise scans `J2` -> `J1`.
  */
 export function getDefaultEndEffector(
   placements: Record<string, ComponentPlacement>,
@@ -109,47 +112,66 @@ export function getDefaultEndEffector(
   transmissions: Record<string, TransmissionDef>,
 ): EndEffectorConfig | null {
   if (
+    placements[PREFERRED_REV_C_EE_ID] &&
+    getDrivingJointIds(PREFERRED_REV_C_EE_ID, placements, joints, transmissions).length > 0
+  ) {
+    return { componentId: PREFERRED_REV_C_EE_ID, localOffset: [0, 0, 0] };
+  }
+
+  if (
+    placements[PREFERRED_REV_B_EE_ID] &&
+    getDrivingJointIds(PREFERRED_REV_B_EE_ID, placements, joints, transmissions).length > 0
+  ) {
+    return { componentId: PREFERRED_REV_B_EE_ID, localOffset: [0, 0, 0] };
+  }
+
+  const fk = computeForwardKinematics(placements, joints, transmissions);
+
+  const pickFurthestDriven = (jointIds: JointId[]): EndEffectorConfig | null => {
+    for (const jid of jointIds) {
+      const joint = joints[jid];
+      if (!isJointConfigured(joint, transmissions)) continue;
+
+      const axisEntry = fk.jointWorldAxes.find((a) => a.jointId === jid);
+      const originWorld: Vec3 = axisEntry?.originWorld ?? [0, 0, 0];
+
+      const candidates = [
+        ...(joint.childComponentId ? [joint.childComponentId] : []),
+        ...(joint.additionalDrivenIds ?? []),
+      ].filter((id) => Boolean(placements[id]));
+
+      if (candidates.length === 0) continue;
+
+      let bestId = candidates[0];
+      let bestDist = -1;
+      for (const cid of candidates) {
+        const pose = computeEndEffectorWorldPose(placements, fk.effectiveLocalTransforms, {
+          componentId: cid,
+          localOffset: [0, 0, 0],
+        });
+        if (!pose) continue;
+        const d = dist3(pose.position, originWorld);
+        if (d > bestDist) {
+          bestDist = d;
+          bestId = cid;
+        }
+      }
+      return { componentId: bestId, localOffset: [0, 0, 0] };
+    }
+    return null;
+  };
+
+  const upper = pickFurthestDriven(['J4', 'J3']);
+  if (upper) return upper;
+
+  if (
     placements[PREFERRED_REV_A_EE_ID] &&
     getDrivingJointIds(PREFERRED_REV_A_EE_ID, placements, joints, transmissions).length > 0
   ) {
     return { componentId: PREFERRED_REV_A_EE_ID, localOffset: [0, 0, 0] };
   }
 
-  const fk = computeForwardKinematics(placements, joints, transmissions);
-
-  for (let i = JOINT_ORDER.length - 1; i >= 0; i--) {
-    const jid = JOINT_ORDER[i];
-    const joint = joints[jid];
-    if (!isJointConfigured(joint, transmissions)) continue;
-
-    const axisEntry = fk.jointWorldAxes.find((a) => a.jointId === jid);
-    const originWorld: Vec3 = axisEntry?.originWorld ?? [0, 0, 0];
-
-    const candidates = [
-      ...(joint.childComponentId ? [joint.childComponentId] : []),
-      ...(joint.additionalDrivenIds ?? []),
-    ].filter((id) => Boolean(placements[id]));
-
-    if (candidates.length === 0) continue;
-
-    let bestId = candidates[0];
-    let bestDist = -1;
-    for (const cid of candidates) {
-      const pose = computeEndEffectorWorldPose(placements, fk.effectiveLocalTransforms, {
-        componentId: cid,
-        localOffset: [0, 0, 0],
-      });
-      if (!pose) continue;
-      const d = dist3(pose.position, originWorld);
-      if (d > bestDist) {
-        bestDist = d;
-        bestId = cid;
-      }
-    }
-    return { componentId: bestId, localOffset: [0, 0, 0] };
-  }
-
-  return null;
+  return pickFurthestDriven(['J2', 'J1']);
 }
 
 /**
@@ -187,6 +209,66 @@ export function computePositionJacobian(
   }
 
   return [rowX, rowY, rowZ];
+}
+
+/**
+ * Exact singular values `[σ_min, σ_mid, σ_max]` (sorted ascending, m/rad) of a
+ * `3 × n` geometric position Jacobian via closed-form eigenvalues of `M = J * J^T`.
+ */
+export function computeJacobianSingularValues(J: number[][]): [number, number, number] {
+  const n = J[0]?.length ?? 0;
+  if (n === 0 || J.length !== 3) return [0, 0, 0];
+
+  const m00 = J[0].reduce((s, v) => s + v * v, 0);
+  const m11 = J[1].reduce((s, v) => s + v * v, 0);
+  const m22 = J[2].reduce((s, v) => s + v * v, 0);
+  let m01 = 0;
+  let m02 = 0;
+  let m12 = 0;
+  for (let k = 0; k < n; k++) {
+    m01 += J[0][k] * J[1][k];
+    m02 += J[0][k] * J[2][k];
+    m12 += J[1][k] * J[2][k];
+  }
+
+  const p1 = m01 * m01 + m02 * m02 + m12 * m12;
+  if (p1 < 1e-24) {
+    const eigs = [m00, m11, m22].sort((a, b) => a - b);
+    return [
+      Math.sqrt(Math.max(0, eigs[0])),
+      Math.sqrt(Math.max(0, eigs[1])),
+      Math.sqrt(Math.max(0, eigs[2])),
+    ];
+  }
+
+  const q = (m00 + m11 + m22) / 3;
+  const p2 = (m00 - q) ** 2 + (m11 - q) ** 2 + (m22 - q) ** 2 + 2 * p1;
+  const p = Math.sqrt(p2 / 6);
+  const invP = 1 / p;
+
+  const b00 = (m00 - q) * invP;
+  const b11 = (m11 - q) * invP;
+  const b22 = (m22 - q) * invP;
+  const b01 = m01 * invP;
+  const b02 = m02 * invP;
+  const b12 = m12 * invP;
+
+  const detB =
+    b00 * (b11 * b22 - b12 * b12) -
+    b01 * (b01 * b22 - b12 * b02) +
+    b02 * (b01 * b12 - b11 * b02);
+  const r = Math.max(-1, Math.min(1, detB / 2));
+  const phi = Math.acos(r) / 3;
+
+  const eig1 = q + 2 * p * Math.cos(phi);
+  const eig3 = q + 2 * p * Math.cos(phi + (2 * Math.PI) / 3);
+  const eig2 = 3 * q - eig1 - eig3;
+  const eigs = [eig1, eig2, eig3].sort((a, b) => a - b);
+  return [
+    Math.sqrt(Math.max(0, eigs[0])),
+    Math.sqrt(Math.max(0, eigs[1])),
+    Math.sqrt(Math.max(0, eigs[2])),
+  ];
 }
 
 /**
@@ -268,6 +350,21 @@ function buildMultiStartSeeds(
     pushUnique([seed0[0] + Math.PI / 2]);
     pushUnique([seed0[0] - Math.PI / 2]);
     return seeds;
+  }
+
+  if (n >= 3) {
+    const elbowFlipPlus = [...seed0];
+    elbowFlipPlus[2] = seed0[2] + Math.PI / 2;
+    pushUnique(elbowFlipPlus);
+
+    const elbowFlipMinus = [...seed0];
+    elbowFlipMinus[2] = seed0[2] - Math.PI / 2;
+    pushUnique(elbowFlipMinus);
+
+    const yawElbowFlip = [...seed0];
+    yawElbowFlip[0] = seed0[0] + Math.PI;
+    yawElbowFlip[2] = seed0[2] + Math.PI / 2;
+    pushUnique(yawElbowFlip);
   }
 
   const j1Candidates = [0, Math.PI / 2, -Math.PI / 2, Math.PI];
@@ -401,9 +498,16 @@ export function solveInverseKinematics(params: IkSolveParams): IkSolveResult {
       if (errNorm <= positionToleranceM) break;
 
       const J = computePositionJacobian(evalState.eePos, activeJointIds, evalState.jointWorldAxes);
+      const sigmas = computeJacobianSingularValues(J);
+      const effSigma = n >= 3 ? sigmas[0] : n === 2 ? sigmas[1] : sigmas[2];
+      // Adaptive singularity-robust damping prevents violent steps near singularities
+      const lambdaEff = Math.max(
+        lambda,
+        effSigma < 0.04 ? 0.08 * (1 - effSigma / 0.04) : 0,
+      );
 
-      // Build normal equations: A = J^T * J + lambda^2 * I_n, rhs = J^T * errVec
-      const lambdaSq = lambda * lambda;
+      // Build normal equations: A = J^T * J + lambdaEff^2 * I_n, rhs = J^T * errVec
+      const lambdaSq = lambdaEff * lambdaEff;
       const A: number[][] = Array.from({ length: n }, () => new Array<number>(n).fill(0));
       const rhs = new Array<number>(n).fill(0);
 
@@ -466,7 +570,21 @@ export function solveInverseKinematics(params: IkSolveParams): IkSolveResult {
   };
 
   const seed0 = activeJointIds.map((jid) => baseFk.jointStates[jid].outputAngleRad);
+  const seedDist = (theta: number[]): number => {
+    let sumSq = 0;
+    for (let i = 0; i < n; i++) {
+      const joint = joints[activeJointIds[i]];
+      const d =
+        joint.limits == null
+          ? Math.atan2(Math.sin(theta[i] - seed0[i]), Math.cos(theta[i] - seed0[i]))
+          : theta[i] - seed0[i];
+      sumSq += d * d;
+    }
+    return Math.sqrt(sumSq);
+  };
+
   let best = runLocalSolve(seed0);
+  let bestDist = seedDist(best.theta);
   let totalIterations = best.iterations;
 
   if (multiStart && best.errNorm > positionToleranceM) {
@@ -474,10 +592,21 @@ export function solveInverseKinematics(params: IkSolveParams): IkSolveResult {
     for (const seed of extraSeeds) {
       const candidate = runLocalSolve(seed);
       totalIterations += candidate.iterations;
-      if (candidate.errNorm < best.errNorm - 1e-6) {
+      const candDist = seedDist(candidate.theta);
+      const bestReached = best.errNorm <= positionToleranceM;
+      const candReached = candidate.errNorm <= positionToleranceM;
+      if (candReached && !bestReached) {
         best = candidate;
+        bestDist = candDist;
+      } else if (candReached && bestReached) {
+        if (candDist < bestDist - 1e-6) {
+          best = candidate;
+          bestDist = candDist;
+        }
+      } else if (candidate.errNorm < best.errNorm - 1e-6) {
+        best = candidate;
+        bestDist = candDist;
       }
-      if (best.errNorm <= positionToleranceM) break;
     }
   }
 

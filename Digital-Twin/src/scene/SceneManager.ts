@@ -1,6 +1,8 @@
 import * as THREE from 'three';
 import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
+import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
+import { applyPartMaterial } from './PartMaterials';
 import type {
   CameraMode,
   ComponentPlacement,
@@ -15,10 +17,9 @@ import type {
 const DEFAULT_TARGET = new THREE.Vector3(0, 0, 0.12);
 const DEFAULT_PERSP_POS = new THREE.Vector3(0.6, -0.6, 0.45);
 const ORTHO_BASE_HALF_HEIGHT = 0.45;
-const HIGHLIGHT_COLOR = 0x1d63dc;
-const HIGHLIGHT_INTENSITY = 0.45;
-const COLLISION_COLOR = 0xef4444;
-const COLLISION_INTENSITY = 0.65;
+const HIGHLIGHT_TINT = new THREE.Color(0x3b82f6);
+const HIGHLIGHT_EMISSIVE = 0x1d4ed8;
+const HIGHLIGHT_INTENSITY = 0.35;
 const CLICK_MOVE_THRESHOLD_PX = 5;
 
 function isHierarchyVisible(obj: THREE.Object3D): boolean {
@@ -54,11 +55,13 @@ export interface IkVisualsParams {
   tcpWorld: Vec3 | null;
   targetWorld: Vec3 | null;
   reachable: boolean | null;
+  blocked?: boolean;
 }
 
 export class SceneManager {
   private readonly container: HTMLElement;
   private readonly renderer: THREE.WebGLRenderer;
+  private readonly envRenderTarget: THREE.WebGLRenderTarget;
   private readonly scene: THREE.Scene;
   private readonly perspectiveCamera: THREE.PerspectiveCamera;
   private readonly orthoCamera: THREE.OrthographicCamera;
@@ -74,6 +77,7 @@ export class SceneManager {
   private readonly ikOverlayGroup: THREE.Group;
   private readonly tcpMarker: THREE.Group;
   private readonly ikTargetMarker: THREE.Group;
+  private readonly ikTargetHaloMat: THREE.MeshBasicMaterial;
   private readonly ikErrorLine: THREE.Line;
   private loadedSceneRoot: THREE.Object3D | null = null;
   private readonly resizeObserver: ResizeObserver;
@@ -84,7 +88,6 @@ export class SceneManager {
   private isGizmoDragging = false;
   private attachedNodeId: string | null = null;
   private selectedNodeId: string | null = null;
-  private collidingNodeIds = new Set<string>();
   private gizmoTargetKind: 'component' | 'ik' | null = null;
   private nodeMap = new Map<string, THREE.Object3D>();
   private onSelectCallback: ((id: string | null) => void) | null = null;
@@ -92,7 +95,7 @@ export class SceneManager {
   private ikCallbacks: IkCallbacks = {};
   private originalEmissives = new Map<
     THREE.MeshStandardMaterial,
-    { color: number; intensity: number }
+    { albedo: number; color: number; intensity: number }
   >();
   private rafId: number | null = null;
   private disposed = false;
@@ -105,7 +108,7 @@ export class SceneManager {
     const aspect = width / height;
 
     this.scene = new THREE.Scene();
-    this.scene.background = new THREE.Color('#12161c');
+    this.scene.background = new THREE.Color('#131417');
 
     // World frame is Z-up (metres). Set camera.up BEFORE constructing OrbitControls.
     this.perspectiveCamera = new THREE.PerspectiveCamera(45, aspect, 0.005, 50);
@@ -129,8 +132,14 @@ export class SceneManager {
     this.renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
     this.renderer.setSize(width, height);
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    this.renderer.toneMappingExposure = 1.05;
+    this.renderer.toneMappingExposure = 1.0;
     container.appendChild(this.renderer.domElement);
+
+    const pmremGenerator = new THREE.PMREMGenerator(this.renderer);
+    this.envRenderTarget = pmremGenerator.fromScene(new RoomEnvironment(), 0.04);
+    this.scene.environment = this.envRenderTarget.texture;
+    this.scene.environmentIntensity = 0.55;
+    pmremGenerator.dispose();
 
     this.controls = new OrbitControls(this.activeCamera, this.renderer.domElement);
     this.controls.enableDamping = true;
@@ -174,21 +183,21 @@ export class SceneManager {
       }
     });
 
-    // Lighting
-    const hemiLight = new THREE.HemisphereLight(0xdce6f5, 0x2a313c, 0.9);
+    // Neutral studio lighting so white 3D-printed parts stay crisp white and metals gleam
+    const hemiLight = new THREE.HemisphereLight(0xf1f4f8, 0x2a2d35, 0.5);
     hemiLight.position.set(0, 0, 2);
     this.scene.add(hemiLight);
 
-    const keyLight = new THREE.DirectionalLight(0xffffff, 1.05);
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.15);
     keyLight.position.set(1.5, -1.8, 2.2);
     this.scene.add(keyLight);
 
-    const fillLight = new THREE.DirectionalLight(0xa8c0e0, 0.45);
-    fillLight.position.set(-1.5, 1.2, 0.8);
+    const fillLight = new THREE.DirectionalLight(0xd8e0ea, 0.42);
+    fillLight.position.set(-1.6, 1.4, 1.0);
     this.scene.add(fillLight);
 
     // 1.0 m x 1.0 m ground grid with 20 divisions -> 50 mm cells on the XY plane (Z = 0)
-    this.gridHelper = new THREE.GridHelper(1.0, 20, 0x3b4a5e, 0x242e3b);
+    this.gridHelper = new THREE.GridHelper(1.0, 20, 0x30343d, 0x1d2026);
     this.gridHelper.rotation.x = Math.PI / 2;
     this.scene.add(this.gridHelper);
 
@@ -259,6 +268,7 @@ export class SceneManager {
       transparent: true,
       opacity: 0.8,
     });
+    this.ikTargetHaloMat = haloMat;
     const halo = new THREE.Mesh(new THREE.TorusGeometry(0.015, 0.0016, 10, 28), haloMat);
     halo.renderOrder = 1001;
     this.ikTargetMarker.add(halo);
@@ -303,8 +313,9 @@ export class SceneManager {
   }
 
   setIkVisuals(params: IkVisualsParams): void {
-    const { visible, gizmoActive, tcpWorld, targetWorld, reachable } = params;
+    const { visible, gizmoActive, tcpWorld, targetWorld, reachable, blocked = false } = params;
     this.ikOverlayGroup.visible = visible;
+    this.ikTargetHaloMat.color.setHex(blocked ? 0xf87171 : 0xf5d0fe);
 
     if (visible && tcpWorld) {
       this.tcpMarker.visible = true;
@@ -338,7 +349,7 @@ export class SceneManager {
         posAttr.needsUpdate = true;
         this.ikErrorLine.geometry.computeBoundingSphere();
         const mat = this.ikErrorLine.material as THREE.LineBasicMaterial;
-        mat.color.setHex(reachable === false ? 0xf59e0b : 0x56d364);
+        mat.color.setHex(blocked ? 0xef4444 : reachable === false ? 0xf59e0b : 0x56d364);
       } else {
         this.ikErrorLine.visible = false;
       }
@@ -398,31 +409,26 @@ export class SceneManager {
     }
     this.attachedNodeId = null;
     this.selectedNodeId = null;
-    this.collidingNodeIds.clear();
     this.clearHighlights();
     this.clearAssembly();
 
     this.loadedSceneRoot = sceneRoot;
     this.nodeMap = nodeMap;
 
-    // Assign nodeId tags and clone per-instance materials so repeated parts highlight independently
+    // Assign nodeId tags and apply realistic PBR materials per CAD component
     for (const [nodeId, obj] of nodeMap) {
       const hasDirectMesh =
         obj instanceof THREE.Mesh || obj.children.some((c) => c instanceof THREE.Mesh);
       if (!hasDirectMesh) continue;
-      const tagAndClone = (mesh: THREE.Mesh) => {
+      const tagAndStyle = (mesh: THREE.Mesh) => {
         mesh.userData.nodeId = nodeId;
-        if (Array.isArray(mesh.material)) {
-          mesh.material = mesh.material.map((m) => m.clone());
-        } else if (mesh.material) {
-          mesh.material = mesh.material.clone();
-        }
+        applyPartMaterial(mesh, nodeId);
       };
       if (obj instanceof THREE.Mesh) {
-        tagAndClone(obj);
+        tagAndStyle(obj);
       } else {
         for (const child of obj.children) {
-          if (child instanceof THREE.Mesh) tagAndClone(child);
+          if (child instanceof THREE.Mesh) tagAndStyle(child);
         }
       }
     }
@@ -639,6 +645,7 @@ export class SceneManager {
 
   private clearHighlights(): void {
     for (const [mat, prev] of this.originalEmissives) {
+      mat.color.setHex(prev.albedo);
       mat.emissive.setHex(prev.color);
       mat.emissiveIntensity = prev.intensity;
     }
@@ -655,10 +662,12 @@ export class SceneManager {
         if (mat instanceof THREE.MeshStandardMaterial) {
           if (!this.originalEmissives.has(mat)) {
             this.originalEmissives.set(mat, {
+              albedo: mat.color.getHex(),
               color: mat.emissive.getHex(),
               intensity: mat.emissiveIntensity,
             });
           }
+          mat.color.lerp(HIGHLIGHT_TINT, 0.72);
           mat.emissive.setHex(colorHex);
           mat.emissiveIntensity = intensity;
         }
@@ -669,20 +678,12 @@ export class SceneManager {
   private refreshHighlights(): void {
     this.clearHighlights();
     if (this.selectedNodeId) {
-      this.applyNodeHighlight(this.selectedNodeId, HIGHLIGHT_COLOR, HIGHLIGHT_INTENSITY);
-    }
-    for (const id of this.collidingNodeIds) {
-      this.applyNodeHighlight(id, COLLISION_COLOR, COLLISION_INTENSITY);
+      this.applyNodeHighlight(this.selectedNodeId, HIGHLIGHT_EMISSIVE, HIGHLIGHT_INTENSITY);
     }
   }
 
   setSelected(nodeId: string | null): void {
     this.selectedNodeId = nodeId;
-    this.refreshHighlights();
-  }
-
-  setCollidingNodes(nodeIds: string[]): void {
-    this.collidingNodeIds = new Set(nodeIds);
     this.refreshHighlights();
   }
 
@@ -891,6 +892,8 @@ export class SceneManager {
     });
     this.clearHighlights();
     this.clearAssembly();
+    this.scene.environment = null;
+    this.envRenderTarget.dispose();
     this.controls.dispose();
     this.renderer.dispose();
     if (this.renderer.domElement.parentNode === this.container) {

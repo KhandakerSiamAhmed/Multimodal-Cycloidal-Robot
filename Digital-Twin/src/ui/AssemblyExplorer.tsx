@@ -1,6 +1,18 @@
-import { useState } from 'react';
+import { useMemo, useState } from 'react';
 import { isTransformModified } from '../core/assembly/transforms';
 import { useAppStore } from '../state/useAppStore';
+import {
+  IconBox,
+  IconChevronDown,
+  IconChevronRight,
+  IconClose,
+  IconEye,
+  IconEyeOff,
+  IconLayers,
+  IconLock,
+  IconSearch,
+  IconUnlock,
+} from './Icons';
 
 const DEFAULT_EXPANDED = new Set([
   'current_assembly',
@@ -8,7 +20,11 @@ const DEFAULT_EXPANDED = new Set([
   'current_assembly/shoulder_assembly',
 ]);
 
-export function AssemblyExplorer() {
+interface AssemblyExplorerProps {
+  onClose?: () => void;
+}
+
+export function AssemblyExplorer({ onClose }: AssemblyExplorerProps) {
   const cadStatus = useAppStore((s) => s.cadStatus);
   const cadError = useAppStore((s) => s.cadError);
   const rootIds = useAppStore((s) => s.rootComponentIds);
@@ -24,6 +40,33 @@ export function AssemblyExplorer() {
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(DEFAULT_EXPANDED));
   const [renamingId, setRenamingId] = useState<string | null>(null);
   const [renameDraft, setRenameDraft] = useState('');
+  const [filterQuery, setFilterQuery] = useState('');
+
+  const trimmedQuery = filterQuery.trim().toLowerCase();
+
+  // When filtering, keep every matching node plus all of its ancestors
+  const visibleIds = useMemo(() => {
+    if (!trimmedQuery) return null;
+    const set = new Set<string>();
+    const visit = (id: string): boolean => {
+      const comp = components[id];
+      if (!comp) return false;
+      const selfMatch =
+        comp.name.toLowerCase().includes(trimmedQuery) ||
+        comp.id.toLowerCase().includes(trimmedQuery);
+      let childMatch = false;
+      for (const cid of childrenByParent[id] ?? []) {
+        if (visit(cid)) childMatch = true;
+      }
+      if (selfMatch || childMatch) {
+        set.add(id);
+        return true;
+      }
+      return false;
+    };
+    for (const rid of rootIds) visit(rid);
+    return set;
+  }, [trimmedQuery, components, childrenByParent, rootIds]);
 
   const toggleExpand = (id: string) => {
     setExpanded((prev) => {
@@ -46,18 +89,20 @@ export function AssemblyExplorer() {
   };
 
   const renderNode = (id: string, depth: number) => {
+    if (visibleIds && !visibleIds.has(id)) return null;
     const comp = components[id];
     if (!comp) return null;
-    const children = childrenByParent[id] ?? [];
-    const isAssembly = children.length > 0;
-    const isExpanded = expanded.has(id);
+    const allChildren = childrenByParent[id] ?? [];
+    const isAssembly = allChildren.length > 0;
+    const isExpanded = trimmedQuery ? true : expanded.has(id);
     const isSelected = selectedId === id;
     const modified = isTransformModified(comp);
+    const hasActiveFlag = !comp.visible || comp.locked;
 
     return (
       <div key={id}>
         <div
-          className={`tree-row${isSelected ? ' selected' : ''}${!comp.visible ? ' is-hidden' : ''}`}
+          className={`tree-row${isSelected ? ' selected' : ''}${!comp.visible ? ' is-hidden' : ''}${hasActiveFlag ? ' has-flag' : ''}`}
           style={{ paddingLeft: `${8 + depth * 12}px` }}
           onClick={() => selectComponent(id)}
           onDoubleClick={() => {
@@ -81,14 +126,14 @@ export function AssemblyExplorer() {
                 toggleExpand(id);
               }}
             >
-              {isExpanded ? '▾' : '▸'}
+              {isExpanded ? <IconChevronDown size={11} /> : <IconChevronRight size={11} />}
             </button>
           ) : (
             <span className="tree-chevron-spacer" />
           )}
 
-          <span className={`tree-kind ${isAssembly ? 'kind-asm' : 'kind-part'}`}>
-            {isAssembly ? 'A' : 'P'}
+          <span className={`tree-icon ${isAssembly ? 'icon-asm' : 'icon-part'}`}>
+            {isAssembly ? <IconLayers size={12} /> : <IconBox size={12} />}
           </span>
 
           {renamingId === id ? (
@@ -122,25 +167,25 @@ export function AssemblyExplorer() {
           <div className="tree-actions" onClick={(e) => e.stopPropagation()}>
             <button
               type="button"
-              className={`tree-act-btn${!comp.visible ? ' act-off' : ''}`}
+              className={`tree-act-btn${!comp.visible ? ' act-off is-pinned' : ''}`}
               title={comp.visible ? 'Hide' : 'Show'}
               aria-label={comp.visible ? `Hide ${comp.name}` : `Show ${comp.name}`}
               onClick={() => setComponentVisibility(id, !comp.visible)}
             >
-              {comp.visible ? 'V' : '—'}
+              {comp.visible ? <IconEye size={12} /> : <IconEyeOff size={12} />}
             </button>
             <button
               type="button"
-              className={`tree-act-btn${comp.locked ? ' act-locked' : ''}`}
+              className={`tree-act-btn${comp.locked ? ' act-locked is-pinned' : ''}`}
               title={comp.locked ? 'Unlock' : 'Lock'}
               aria-label={comp.locked ? `Unlock ${comp.name}` : `Lock ${comp.name}`}
               onClick={() => setComponentLocked(id, !comp.locked)}
             >
-              {comp.locked ? 'L' : 'u'}
+              {comp.locked ? <IconLock size={12} /> : <IconUnlock size={12} />}
             </button>
           </div>
         </div>
-        {isAssembly && isExpanded && children.map((cid) => renderNode(cid, depth + 1))}
+        {isAssembly && isExpanded && allChildren.map((cid) => renderNode(cid, depth + 1))}
       </div>
     );
   };
@@ -148,14 +193,55 @@ export function AssemblyExplorer() {
   return (
     <aside className="panel panel-left">
       <div className="panel-header">
-        Assembly Explorer{cadStatus === 'loaded' ? ` (${partCount})` : ''}
+        <span className="panel-header-title">
+          Assembly{cadStatus === 'loaded' ? <span className="panel-count">{partCount}</span> : null}
+        </span>
+        {onClose && (
+          <button
+            type="button"
+            className="panel-close-btn"
+            onClick={onClose}
+            title="Collapse Assembly Explorer ([)"
+            aria-label="Collapse Assembly Explorer"
+          >
+            <IconClose size={12} />
+          </button>
+        )}
       </div>
+
+      {cadStatus === 'loaded' && (
+        <div className="explorer-search">
+          <IconSearch size={12} className="explorer-search-icon" />
+          <input
+            type="text"
+            className="explorer-search-input"
+            placeholder="Filter parts…"
+            aria-label="Filter parts"
+            value={filterQuery}
+            onChange={(e) => setFilterQuery(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === 'Escape' && filterQuery) {
+                e.stopPropagation();
+                setFilterQuery('');
+              }
+            }}
+          />
+          {filterQuery && (
+            <button
+              type="button"
+              className="explorer-search-clear"
+              onClick={() => setFilterQuery('')}
+              aria-label="Clear filter"
+            >
+              <IconClose size={11} />
+            </button>
+          )}
+        </div>
+      )}
+
       <div className="panel-body explorer-body">
         {cadStatus === 'loading' || cadStatus === 'idle' ? (
-          <div className="empty-state">
-            <p className="empty-title">Loading CAD assembly…</p>
-            <p className="empty-note">Fetching manifest and 3D geometry.</p>
-          </div>
+          <div className="empty-inline">Loading CAD assembly…</div>
         ) : cadStatus === 'error' ? (
           <div className="empty-state error-state">
             <p className="empty-title">CAD load failed</p>
@@ -164,6 +250,8 @@ export function AssemblyExplorer() {
               Retry
             </button>
           </div>
+        ) : visibleIds && visibleIds.size === 0 ? (
+          <div className="empty-inline">No matching parts</div>
         ) : (
           <div className="tree-root" role="tree" aria-label="Assembly hierarchy">
             {rootIds.map((id) => renderNode(id, 0))}
