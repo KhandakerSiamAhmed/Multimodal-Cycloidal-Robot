@@ -264,7 +264,53 @@ export type PickPlacePhase =
   | 'place_dwell'
   | 'retreat_place';
 
-export type PickPlaceGizmoTarget = 'none' | 'pick' | 'place' | 'tcp';
+export type PickPlaceGizmoTarget =
+  | 'none'
+  | 'pick'
+  | 'place'
+  | 'tcp'
+  | 'obstacle_move'
+  | 'obstacle_scale';
+
+export interface ObstacleCubeConfig {
+  id?: string;
+  name?: string;
+  enabled: boolean;
+  centerWorld: Vec3; // metres [x, y, z]
+  sizeM: Vec3; // full side lengths [sx, sy, sz] in metres
+  safetyRadiusM: number; // clearance radius from cube surface in metres
+  linkCylinderRadiusM: number; // physical safety cylinder radius around each arm link in metres
+}
+
+export interface ObstacleCubeItem extends ObstacleCubeConfig {
+  id: string;
+  name: string;
+}
+
+export type ObstacleGeneratorPreset = 'random_3' | 'slalom' | 'gate' | 'wall';
+
+export interface ArmLinkCylinder {
+  part: string;
+  a: Vec3;
+  b: Vec3;
+  radiusM: number;
+}
+
+export type ObstacleDetourStrategy =
+  | 'none'
+  | 'clear'
+  | 'overtake_outer'
+  | 'overtake_side'
+  | 'overtake_over'
+  | 'overtake_diag'
+  | 'slalom_overtake'
+  | 'astar_3d'
+  | 'arch_over'
+  | 'detour_outer'
+  | 'detour_side'
+  | 'potential_push'
+  | 'rrt_connect'
+  | 'joint_via';
 
 export type MotionProfileType = 'scurve' | 'trapezoidal';
 
@@ -358,4 +404,53 @@ export interface PickPlacePlan {
   jointAngleStats: Record<JointId, JointAngleStats>;
   tcpPathSamples: PickPlaceTcpSample[];
   minSigmaMPerRad: number;
+  obstacleActive: boolean;
+  obstacleDetourStrategy: ObstacleDetourStrategy;
+  minObstacleClearanceM: number | null; // min(armDistanceToCubeSurface - safetyRadiusM), null if obstacle disabled
+}
+
+// Pure mathematical 3D safe workspace sphere & flat solid floor surface protection
+export interface SafeWorkspaceSphere {
+  centerWorld: Vec3; // shoulder center projected onto J1 yaw axis
+  outerRadiusM: number; // safe outer 3D sphere radius (with elbow singularity margin)
+  innerRadiusM: number; // safe inner 3D cavity radius (with elbow fold margin)
+  baseCylinderRadiusM: number; // minimum XY radial distance from J1 yaw axis
+  floorSurfaceZM: number; // flat solid surface world Z height (metres)
+  minSafeTcpZM: number; // minimum safe Pick/Place TCP Z above solid surface
+  maxSafeTcpZM: number; // maximum safe TCP Z on outer sphere
+  j3MinZM: number; // minimum safe J3 elbow origin Z above solid surface
+  j4MinZM: number; // minimum safe J4 wrist origin Z above solid surface
+  tcpFloorClearanceM: number; // vertical clearance kept between TCP and solid surface
+  maxGeometricReachM: number; // unmargined geometric reach (L1 + L2 + L3)
+  dof: 2 | 3 | 4;
+}
+
+export type SafePointViolationKind =
+  | 'none'
+  | 'below_floor'
+  | 'outside_outer_sphere'
+  | 'inside_inner_sphere'
+  | 'inside_base_cylinder'
+  | 'kinematic_unreachable'
+  | 'arm_below_floor'
+  | 'singular';
+
+export interface SafePointEvaluation {
+  safe: boolean;
+  violation: SafePointViolationKind;
+  reason: string | null;
+  distFromCenterM: number;
+  radialXyM: number;
+  zAboveFloorM: number;
+  maxHorizontalRadiusAtZM: number;
+  nearestSafePoint: Vec3;
+}
+
+export interface ArmFloorClearanceResult {
+  clear: boolean;
+  minClearanceM: number;
+  worstPart: 'TCP' | 'J4' | 'J3' | 'J2';
+  worstZM: number;
+  minAllowedZM: number;
+  floorSurfaceZM: number;
 }

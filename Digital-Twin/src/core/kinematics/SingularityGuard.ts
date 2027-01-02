@@ -31,6 +31,13 @@ import {
   defaultTransmissionModel,
   type ITransmissionModel,
 } from '../transmission/TransmissionModel';
+import {
+  assessArmFloorClearanceFromFk,
+  DEFAULT_FLOOR_SURFACE_Z_M,
+  FLOOR_TOLERANCE_M,
+  isEscapingFloorViolation,
+  TCP_FLOOR_CLEARANCE_M,
+} from './SafeWorkspace';
 import type {
   AnalyticalIkBranch,
   ComponentPlacement,
@@ -107,6 +114,8 @@ export interface SmoothIkPlanParams {
   j4LockedAngleDeg?: number;
   enforceSafePosture?: boolean;
   positionToleranceM?: number;
+  floorSurfaceZM?: number | null;
+  linkRadiusM?: number;
   model?: ITransmissionModel;
 }
 
@@ -507,8 +516,14 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
     j4LockedAngleDeg = 0,
     enforceSafePosture = false,
     positionToleranceM = DEFAULT_TOLERANCE_M,
+    floorSurfaceZM = DEFAULT_FLOOR_SURFACE_Z_M,
+    linkRadiusM = 0.022,
     model = defaultTransmissionModel,
   } = params;
+
+  const checkFloor = floorSurfaceZM !== null;
+  const effFloorZ = floorSurfaceZM ?? DEFAULT_FLOOR_SURFACE_Z_M;
+  const minSafeTcpZ = effFloorZ + Math.max(TCP_FLOOR_CLEARANCE_M, linkRadiusM);
 
   if (!placements[endEffector.componentId]) {
     const msg = `End-effector component "${endEffector.componentId}" does not exist in the assembly.`;
@@ -678,6 +693,27 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
 
   const startSing = assess(joints);
   const startOut = extractOutputAnglesFromFk(startFk, activeJointIds);
+  const startFloor = checkFloor
+    ? assessArmFloorClearanceFromFk(placements, startFk, endEffector, effFloorZ, linkRadiusM)
+    : null;
+
+  // Fail fast if target lies below the flat solid surface safe height (unless escaping upward)
+  if (
+    checkFloor &&
+    targetPositionWorld[2] < minSafeTcpZ - FLOOR_TOLERANCE_M &&
+    !(startFloor && !startFloor.clear && targetPositionWorld[2] > startTcp[2] + 0.0005)
+  ) {
+    return makeBlockedPlan({
+      startTcp,
+      targetPositionWorld,
+      activeJointIds,
+      solverUsed,
+      status: 'jump_blocked',
+      warning: `Held position — target is below the flat solid surface safe height (min Z = ${(minSafeTcpZ * 1000).toFixed(1)} mm).`,
+      singularityKind: 'none',
+      minSigmaMPerRad: startSing.minSigmaMPerRad,
+    });
+  }
 
   // ---------------- Explicit branch selection click ----------------
   if (branchPreference !== 'auto') {
@@ -714,6 +750,27 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
 
     const destJoints = buildJointsWithMotors(joints, res.solvedMotorAnglesRad);
     const destSing = assess(destJoints);
+    if (checkFloor && startFloor) {
+      const destFk = computeForwardKinematics(placements, destJoints, transmissions, model);
+      const destFloor = assessArmFloorClearanceFromFk(placements, destFk, endEffector, effFloorZ, linkRadiusM);
+      if (!destFloor.clear && !isEscapingFloorViolation(startFloor, destFloor)) {
+        return makeBlockedPlan({
+          startTcp,
+          targetPositionWorld,
+          activeJointIds,
+          solverUsed,
+          status: 'jump_blocked',
+          warning: `Held position — arm (${destFloor.worstPart}) would cross below the flat solid surface (Z = ${(destFloor.worstZM * 1000).toFixed(1)} mm < ${(destFloor.minAllowedZM * 1000).toFixed(1)} mm).`,
+          singularityKind: 'none',
+          minSigmaMPerRad: destSing.minSigmaMPerRad,
+          branches: res.branches,
+          selectedBranchIndex: res.selectedBranchIndex,
+          geometrySummary: res.geometrySummary,
+          geometrySummary3Dof: res.geometrySummary3Dof,
+          geometrySummary4Dof: res.geometrySummary4Dof,
+        });
+      }
+    }
     if (destSing.isSingular && !isEscapingSingularity(startSing, destSing)) {
       const warn = `Held position — ${destSing.reason}. No smooth motion executed.`;
       return makeBlockedPlan({
@@ -806,6 +863,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
     let curJoints = joints;
     let curOut = startOut;
     let curSing = startSing;
+    let curFloor = startFloor;
     let curBranchKey = preferredBranchKey;
     let minSigmaAlongPath = startSing.minSigmaMPerRad;
     const motorWaypoints: Array<Partial<Record<JointId, number>>> = [];
@@ -863,6 +921,18 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
       }
 
       const nextJoints = buildJointsWithMotors(curJoints, res.solvedMotorAnglesRad);
+      if (checkFloor && curFloor) {
+        const nextFk = computeForwardKinematics(placements, nextJoints, transmissions, model);
+        const nextFloor = assessArmFloorClearanceFromFk(placements, nextFk, endEffector, effFloorZ, linkRadiusM);
+        if (!nextFloor.clear && !isEscapingFloorViolation(curFloor, nextFloor)) {
+          cartesianOk = false;
+          failureStatus = 'jump_blocked';
+          failureBranches = res.branches;
+          failureWarning = `Held position — arm (${nextFloor.worstPart}) would cross below the flat solid surface (Z = ${(nextFloor.worstZM * 1000).toFixed(1)} mm < ${(nextFloor.minAllowedZM * 1000).toFixed(1)} mm).`;
+          break;
+        }
+        curFloor = nextFloor;
+      }
       const nextSing = assess(nextJoints);
       if (nextSing.isSingular && !isEscapingSingularity(curSing, nextSing)) {
         cartesianOk = false;
@@ -921,13 +991,22 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
     } else {
       const destJoints = buildJointsWithMotors(joints, res.solvedMotorAnglesRad);
       const destSing = assess(destJoints);
-      if (destSing.isSingular && !isEscapingSingularity(startSing, destSing)) {
+      if (checkFloor && startFloor) {
+        const destFk = computeForwardKinematics(placements, destJoints, transmissions, model);
+        const destFloor = assessArmFloorClearanceFromFk(placements, destFk, endEffector, effFloorZ, linkRadiusM);
+        if (!destFloor.clear && !isEscapingFloorViolation(startFloor, destFloor)) {
+          failureStatus = 'jump_blocked';
+          failureBranches = res.branches;
+          failureWarning = `Held position — arm (${destFloor.worstPart}) would cross below the flat solid surface (Z = ${(destFloor.worstZM * 1000).toFixed(1)} mm < ${(destFloor.minAllowedZM * 1000).toFixed(1)} mm).`;
+        }
+      }
+      if (failureStatus !== 'jump_blocked' && destSing.isSingular && !isEscapingSingularity(startSing, destSing)) {
         failureStatus = 'singularity_blocked';
         failureKind = destSing.kind;
         failureMinSigma = destSing.minSigmaMPerRad;
         failureBranches = res.branches;
         failureWarning = `Held position — ${destSing.reason}.`;
-      } else if (isLiveDrag) {
+      } else if (failureStatus !== 'jump_blocked' && isLiveDrag) {
         const smoothCheck = checkJointStepSmoothness({
           prevOut: startOut,
           nextOut: res.solvedOutputAnglesRad,
@@ -1086,6 +1165,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
       );
 
       let prevSing = startSing;
+      let prevFloor = startFloor;
       let prevLockedJ4Motor = joints.J4?.motorAngleRad;
       let minSigmaAlongArc = startSing.minSigmaMPerRad;
       let arcOk = true;
@@ -1153,6 +1233,22 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
             arcOk = false;
             break;
           }
+          if (checkFloor && prevFloor) {
+            const wpFloor = assessArmFloorClearanceFromFk(placements, wpFk, endEffector, effFloorZ, linkRadiusM);
+            if (!wpFloor.clear && !isEscapingFloorViolation(prevFloor, wpFloor)) {
+              arcOk = false;
+              break;
+            }
+            prevFloor = wpFloor;
+          }
+        } else if (checkFloor && prevFloor) {
+          const wpFk = computeForwardKinematics(placements, stepJoints, transmissions, model);
+          const wpFloor = assessArmFloorClearanceFromFk(placements, wpFk, endEffector, effFloorZ, linkRadiusM);
+          if (!wpFloor.clear && !isEscapingFloorViolation(prevFloor, wpFloor)) {
+            arcOk = false;
+            break;
+          }
+          prevFloor = wpFloor;
         }
 
         const wpSing = assess(stepJoints);

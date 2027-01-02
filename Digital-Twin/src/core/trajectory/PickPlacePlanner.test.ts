@@ -23,7 +23,11 @@ import {
   evaluatePickPlacePlan,
   planPickAndPlace,
 } from './PickPlacePlanner';
-import type { EndEffectorConfig, JointId, Vec3 } from '../types';
+import {
+  assessArmObstacleClearance,
+  DEFAULT_OBSTACLE_CUBE,
+} from './ObstacleAvoidance';
+import type { EndEffectorConfig, JointId, ObstacleCubeConfig, Vec3 } from '../types';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REV_C_PATH = path.resolve(
@@ -274,7 +278,9 @@ describe('PickPlacePlanner (rev_C)', () => {
     const cases: Array<{ deg: number; pick: Vec3; place: Vec3; lift: number }> = [
       { deg: 0, pick: DEFAULT_PICK_WORLD_M, place: DEFAULT_PLACE_WORLD_M, lift: 0.08 },
       { deg: -90, pick: DEFAULT_PICK_WORLD_M, place: DEFAULT_PLACE_WORLD_M, lift: 0.08 },
-      { deg: 90, pick: DEFAULT_PICK_WORLD_M, place: DEFAULT_PLACE_WORLD_M, lift: 0.08 },
+      // With wrist locked +90° (pointing straight UP), J4 hangs ~70.6 mm below TCP,
+      // so Z = 120 mm keeps the servo_holder cleanly above the flat solid surface (-10 mm).
+      { deg: 90, pick: [0.2, -0.18, 0.12], place: [-0.18, -0.18, 0.12], lift: 0.08 },
       { deg: 120, pick: [0.15, -0.14, 0.12], place: [-0.14, -0.14, 0.12], lift: 0.06 },
       { deg: 180, pick: [0.15, -0.14, 0.12], place: [-0.14, -0.14, 0.12], lift: 0.06 },
       { deg: -180, pick: [0.15, -0.14, 0.12], place: [-0.14, -0.14, 0.12], lift: 0.06 },
@@ -368,13 +374,18 @@ describe('PickPlacePlanner (rev_C)', () => {
         };
       }
 
+      const pickPt: Vec3 =
+        lockDeg === 90 ? [0.2, -0.18, 0.12] : DEFAULT_PICK_WORLD_M;
+      const placePt: Vec3 =
+        lockDeg === 90 ? [-0.18, -0.18, 0.12] : DEFAULT_PLACE_WORLD_M;
+
       const plan = planPickAndPlace({
         placements: scene.placements,
         joints: startJoints,
         transmissions: scene.transmissions,
         endEffector: GRIPPER_EE,
-        pickWorld: DEFAULT_PICK_WORLD_M,
-        placeWorld: DEFAULT_PLACE_WORLD_M,
+        pickWorld: pickPt,
+        placeWorld: placePt,
         liftHeightM: 0.08,
         dwellSec: 0.25,
         returnToApproach: true,
@@ -863,5 +874,314 @@ describe('PickPlacePlanner (rev_C)', () => {
     expect(
       Math.hypot(t0Tcp[0] - movedTcp[0], t0Tcp[1] - movedTcp[1], t0Tcp[2] - movedTcp[2]),
     ).toBeLessThan(0.0005);
+  });
+
+  it('modifies the trajectory to clear the default obstacle cube with full-arm safety margin', () => {
+    const scene = loadRevC();
+    const clearPlan = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.35,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: null,
+    });
+    expect(clearPlan.valid).toBe(true);
+    expect(clearPlan.obstacleActive).toBe(false);
+    expect(clearPlan.obstacleDetourStrategy).toBe('none');
+
+    const obsPlan = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.35,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: DEFAULT_OBSTACLE_CUBE,
+    });
+    expect(obsPlan.valid).toBe(true);
+    expect(obsPlan.obstacleActive).toBe(true);
+    expect(obsPlan.obstacleDetourStrategy).not.toBe('none');
+    expect(obsPlan.obstacleDetourStrategy).not.toBe('clear');
+    expect(obsPlan.minObstacleClearanceM).not.toBeNull();
+    expect(obsPlan.minObstacleClearanceM!).toBeGreaterThanOrEqual(-0.001);
+
+    // Every evaluated trajectory sample preserves full-arm clearance from the cube
+    const samples = 60;
+    for (let i = 0; i <= samples; i++) {
+      const ev = evaluatePickPlacePlan(obsPlan, (obsPlan.totalDurationSec * i) / samples);
+      const nextJoints = { ...scene.joints };
+      for (const [jid, m] of Object.entries(ev.motorAnglesRad) as Array<[JointId, number | undefined]>) {
+        if (m !== undefined) nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: m };
+      }
+      const clr = assessArmObstacleClearance(
+        scene.placements,
+        nextJoints,
+        scene.transmissions,
+        GRIPPER_EE,
+        DEFAULT_OBSTACLE_CUBE,
+      );
+      expect(clr.armClearanceM).toBeGreaterThanOrEqual(-0.002);
+    }
+
+    // Obstacle-avoiding transit clearly diverges from unobstructed transit
+    const clearTransit = clearPlan.tcpPathSamples.filter((s) => s.phase === 'transit');
+    const obsTransit = obsPlan.tcpPathSamples.filter((s) => s.phase === 'transit');
+    const clearMaxZ = Math.max(...clearTransit.map((s) => s.position[2]));
+    const obsMaxZ = Math.max(...obsTransit.map((s) => s.position[2]));
+    const clearMinY = Math.min(...clearTransit.map((s) => s.position[1]));
+    const obsMinY = Math.min(...obsTransit.map((s) => s.position[1]));
+    expect(Math.abs(obsMaxZ - clearMaxZ) > 0.015 || Math.abs(obsMinY - clearMinY) > 0.015).toBe(
+      true,
+    );
+  });
+
+  it('pushes path farther out when safetyRadiusM grows and adapts to tall side-detour cubes', () => {
+    const scene = loadRevC();
+    const obsSmall: ObstacleCubeConfig = {
+      enabled: true,
+      centerWorld: [0.01, -0.18, 0.11],
+      sizeM: [0.07, 0.07, 0.07],
+      safetyRadiusM: 0.015,
+      linkCylinderRadiusM: 0.022,
+    };
+    const obsLarge: ObstacleCubeConfig = {
+      enabled: true,
+      centerWorld: [0.01, -0.18, 0.11],
+      sizeM: [0.07, 0.07, 0.07],
+      safetyRadiusM: 0.044,
+      linkCylinderRadiusM: 0.022,
+    };
+    const pSmall = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: obsSmall,
+    });
+    const pLarge = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: obsLarge,
+    });
+    expect(pSmall.valid).toBe(true);
+    expect(pLarge.valid).toBe(true);
+    expect(pLarge.minObstacleClearanceM!).toBeGreaterThanOrEqual(-0.002);
+
+    // 55 mm safety radius + 22 mm upper_arm cylinder genuinely intersects Home pose -> blocks cleanly
+    const obsHomeHit: ObstacleCubeConfig = {
+      ...obsLarge,
+      safetyRadiusM: 0.055,
+    };
+    const pHomeHit = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: obsHomeHit,
+    });
+    expect(pHomeHit.valid).toBe(false);
+    expect(pHomeHit.warning).toMatch(/upper_arm.*intersects obstacle safety zone/i);
+
+    // Tall obstacle forcing lateral swing
+    const tallObstacle: ObstacleCubeConfig = {
+      enabled: true,
+      centerWorld: [0.01, -0.18, 0.16],
+      sizeM: [0.06, 0.06, 0.24],
+      safetyRadiusM: 0.025,
+      linkCylinderRadiusM: 0.022,
+    };
+    const pTall = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: tallObstacle,
+    });
+    expect(pTall.valid).toBe(true);
+    expect(pTall.minObstacleClearanceM!).toBeGreaterThanOrEqual(-0.002);
+  });
+
+  it('blocks cleanly when obstacle overlaps Pick or Place and works with J4 lock & both profiles', () => {
+    const scene = loadRevC();
+    const onPick: ObstacleCubeConfig = {
+      enabled: true,
+      centerWorld: [...DEFAULT_PICK_WORLD_M],
+      sizeM: [0.06, 0.06, 0.06],
+      safetyRadiusM: 0.02,
+      linkCylinderRadiusM: 0.022,
+    };
+    const pBlockedPick = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: onPick,
+    });
+    expect(pBlockedPick.valid).toBe(false);
+    expect(pBlockedPick.blocked).toBe(true);
+    expect(pBlockedPick.warning).toMatch(/Pick point is inside obstacle safety zone/i);
+
+    const onPlace: ObstacleCubeConfig = {
+      enabled: true,
+      centerWorld: [...DEFAULT_PLACE_WORLD_M],
+      sizeM: [0.06, 0.06, 0.06],
+      safetyRadiusM: 0.02,
+      linkCylinderRadiusM: 0.022,
+    };
+    const pBlockedPlace = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      obstacle: onPlace,
+    });
+    expect(pBlockedPlace.valid).toBe(false);
+    expect(pBlockedPlace.blocked).toBe(true);
+    expect(pBlockedPlace.warning).toMatch(/Place point is inside obstacle safety zone/i);
+
+    // Trapezoidal + J4 Lock 0°
+    const pTrapLock = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'fixed',
+      targetPitchRad: 0,
+      j4LockEnabled: true,
+      j4LockedAngleDeg: 0,
+      profileType: 'trapezoidal',
+      branchPreference: 'auto',
+      obstacle: DEFAULT_OBSTACLE_CUBE,
+    });
+    expect(pTrapLock.valid).toBe(true);
+    expect(pTrapLock.minObstacleClearanceM!).toBeGreaterThanOrEqual(-0.002);
+  });
+
+  it('rejects Pick/Place outside safe 3D sphere or below solid floor and keeps every sampled pose above the floor', () => {
+    const scene = loadRevC();
+
+    // Outside 3D safe sphere
+    const pFar = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: [0.55, -0.18, 0.12],
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      floorSurfaceZM: -0.01,
+    });
+    expect(pFar.valid).toBe(false);
+    expect(pFar.blocked).toBe(true);
+    expect(pFar.warning).toMatch(/safe 3D range/i);
+
+    // Below solid surface safe height
+    const pLow = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: [-0.18, -0.18, 0.01],
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      floorSurfaceZM: -0.01,
+    });
+    expect(pLow.valid).toBe(false);
+    expect(pLow.blocked).toBe(true);
+    expect(pLow.warning).toMatch(/solid surface/i);
+
+    // Valid low-level Pick & Place keeps TCP and every joint strictly above solid surface (-10 mm)
+    const pValid = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: [0.2, -0.18, 0.05],
+      placeWorld: [-0.18, -0.18, 0.05],
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      floorSurfaceZM: -0.01,
+    });
+    expect(pValid.valid).toBe(true);
+    for (const s of pValid.tcpPathSamples) {
+      expect(s.position[2]).toBeGreaterThanOrEqual(0.029);
+      const ev = evaluatePickPlacePlan(pValid, s.timeSec);
+      const posed = { ...scene.joints };
+      for (const jid of pValid.activeJointIds) {
+        if (ev.motorAnglesRad[jid] !== undefined) {
+          posed[jid] = { ...posed[jid], motorAngleRad: ev.motorAnglesRad[jid]! };
+        }
+      }
+      const fk = computeForwardKinematics(scene.placements, posed, scene.transmissions);
+      const j3 = fk.jointWorldAxes.find((a) => a.jointId === 'J3');
+      const j4 = fk.jointWorldAxes.find((a) => a.jointId === 'J4');
+      if (j3) expect(j3.originWorld[2]).toBeGreaterThanOrEqual(0.049);
+      if (j4) expect(j4.originWorld[2]).toBeGreaterThanOrEqual(0.027);
+    }
   });
 });

@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useState, type RefObject } from 'react';
 import {
   computeJ4GroundPitchRad,
   detectJ4AzimuthSide,
@@ -28,10 +28,12 @@ const RAD_TO_DEG = 180 / Math.PI;
 const DEG_TO_RAD = Math.PI / 180;
 
 interface MotionPanelProps {
+  heightPx?: number | null;
+  panelRef?: RefObject<HTMLElement>;
   onClose?: () => void;
 }
 
-export function MotionPanel({ onClose }: MotionPanelProps) {
+export function MotionPanel({ heightPx = null, panelRef, onClose }: MotionPanelProps) {
   const components = useAppStore((s) => s.components);
   const joints = useAppStore((s) => s.joints);
   const transmissions = useAppStore((s) => s.transmissions);
@@ -95,7 +97,12 @@ export function MotionPanel({ onClose }: MotionPanelProps) {
   const anyRunning = JOINT_ORDER.some((id) => runningJoints[id]) || pickPlacePlaying;
 
   return (
-    <section className="motion-panel" aria-label="Motion Control Panel">
+    <section
+      ref={panelRef}
+      className={heightPx != null ? 'motion-panel motion-panel-resized' : 'motion-panel'}
+      style={heightPx != null ? { height: `${heightPx}px` } : undefined}
+      aria-label="Motion Control Panel"
+    >
       <div className="motion-header">
         <div className="motion-header-left">
           <div className="motion-tabs" role="tablist" aria-label="Motion control mode">

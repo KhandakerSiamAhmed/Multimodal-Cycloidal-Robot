@@ -177,6 +177,13 @@ describe('ConfigurationManager', () => {
         loop: true,
         profileType: 'trapezoidal',
         motorMaxRpmLimits: { J1: 120, J2: 180, J3: 160, J4: 45 },
+        obstacle: {
+          enabled: true,
+          centerWorld: [0.02, -0.2, 0.12],
+          sizeM: [0.06, 0.08, 0.05],
+          safetyRadiusM: 0.04,
+          linkCylinderRadiusM: 0.028,
+        },
       });
       const loaded = loadPickPlaceSession();
       expect(loaded).toEqual({
@@ -189,7 +196,46 @@ describe('ConfigurationManager', () => {
         loop: true,
         profileType: 'trapezoidal',
         motorMaxRpmLimits: { J1: 120, J2: 180, J3: 160, J4: 45 },
+        selectedObstacleId: 'obs_1',
+        linkCylinderRadiusM: 0.028,
+        obstacle: {
+          id: 'obs_1',
+          name: 'Cube 1',
+          enabled: true,
+          centerWorld: [0.02, -0.2, 0.12],
+          sizeM: [0.06, 0.08, 0.05],
+          safetyRadiusM: 0.04,
+          linkCylinderRadiusM: 0.028,
+        },
+        obstacles: [
+          {
+            id: 'obs_1',
+            name: 'Cube 1',
+            enabled: true,
+            centerWorld: [0.02, -0.2, 0.12],
+            sizeM: [0.06, 0.08, 0.05],
+            safetyRadiusM: 0.04,
+            linkCylinderRadiusM: 0.028,
+          },
+        ],
       });
+
+      // Legacy sessions without obstacle load cleanly with obstacle undefined
+      storeMap.set(
+        PICK_PLACE_SESSION_KEY,
+        JSON.stringify({
+          pickPointWorld: [0.1, -0.1, 0.1],
+          placePointWorld: [-0.1, -0.1, 0.1],
+          liftHeightM: 0.08,
+          dwellSec: 0.35,
+          speedScale: 1,
+          returnToApproach: true,
+          loop: false,
+          profileType: 'scurve',
+          motorMaxRpmLimits: { J1: 180, J2: 250, J3: 250, J4: 60 },
+        }),
+      );
+      expect(loadPickPlaceSession()!.obstacle).toBeUndefined();
 
       // Corrupt JSON returns null safely
       storeMap.set(PICK_PLACE_SESSION_KEY, '{corrupt');
@@ -219,6 +265,79 @@ describe('ConfigurationManager', () => {
       expect(clamped.dwellSec).toBe(0);
       expect(clamped.speedScale).toBe(2.5);
       expect(clamped.motorMaxRpmLimits).toEqual({ J1: 5, J2: 600, J3: 150, J4: 60 });
+
+      clearPickPlaceSession();
+      expect(loadPickPlaceSession()).toBeNull();
+
+      // Multi-cube obstacles + selectedObstacleId + linkCylinderRadiusM round-trip
+      savePickPlaceSession({
+        pickPointWorld: [0.2, -0.18, 0.08],
+        placePointWorld: [-0.18, -0.18, 0.08],
+        liftHeightM: 0.08,
+        dwellSec: 0.35,
+        speedScale: 1,
+        returnToApproach: true,
+        loop: false,
+        profileType: 'scurve',
+        motorMaxRpmLimits: { J1: 180, J2: 250, J3: 250, J4: 60 },
+        selectedObstacleId: 'obs_2',
+        linkCylinderRadiusM: 0.028,
+        obstacles: [
+          {
+            id: 'obs_1',
+            name: 'Cube 1',
+            enabled: true,
+            centerWorld: [0.05, -0.18, 0.1],
+            sizeM: [0.05, 0.05, 0.08],
+            safetyRadiusM: 0.02,
+            linkCylinderRadiusM: 0.028,
+          },
+          {
+            id: 'obs_2',
+            name: 'Cube 2',
+            enabled: false,
+            centerWorld: [-0.06, -0.22, 0.12],
+            sizeM: [0.06, 0.06, 0.07],
+            safetyRadiusM: 0.03,
+            linkCylinderRadiusM: 0.028,
+          },
+        ],
+      });
+      const multi = loadPickPlaceSession()!;
+      expect(multi.obstacles).toHaveLength(2);
+      expect(multi.obstacles![0].id).toBe('obs_1');
+      expect(multi.obstacles![1]).toMatchObject({ id: 'obs_2', name: 'Cube 2', enabled: false });
+      expect(multi.selectedObstacleId).toBe('obs_2');
+      expect(multi.linkCylinderRadiusM).toBe(0.028);
+
+      // Legacy single-obstacle session migrates into a 1-element obstacles array
+      storeMap.set(
+        PICK_PLACE_SESSION_KEY,
+        JSON.stringify({
+          pickPointWorld: [0.2, -0.18, 0.08],
+          placePointWorld: [-0.18, -0.18, 0.08],
+          liftHeightM: 0.08,
+          dwellSec: 0.35,
+          speedScale: 1,
+          returnToApproach: true,
+          loop: false,
+          profileType: 'scurve',
+          motorMaxRpmLimits: { J1: 180, J2: 250, J3: 250, J4: 60 },
+          obstacle: {
+            enabled: true,
+            centerWorld: [0.01, -0.18, 0.11],
+            sizeM: [0.07, 0.07, 0.07],
+            safetyRadiusM: 0.035,
+            linkCylinderRadiusM: 0.024,
+          },
+        }),
+      );
+      const migrated = loadPickPlaceSession()!;
+      expect(migrated.obstacles).toHaveLength(1);
+      expect(migrated.obstacles![0].id).toBe('obs_1');
+      expect(migrated.obstacles![0].name).toBe('Cube 1');
+      expect(migrated.linkCylinderRadiusM).toBe(0.024);
+      expect(migrated.selectedObstacleId).toBe('obs_1');
 
       clearPickPlaceSession();
       expect(loadPickPlaceSession()).toBeNull();

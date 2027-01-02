@@ -333,4 +333,24 @@ describe('SingularityGuard', () => {
     expect(blocked.blocked).toBe(true);
     expect(blocked.result.status).toBe('singularity_blocked');
   });
+
+  it('blocks IK targets below the flat solid surface safe height', () => {
+    const { placements, joints, transmissions } = loadAssembly(REV_C_PATH);
+    const blocked = planSmoothIkMotion({
+      placements,
+      joints,
+      transmissions,
+      endEffector: GRIPPER_EE,
+      targetPositionWorld: [0.2, -0.18, 0.01],
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      preferredBranchKey: null,
+      isLiveDrag: false,
+      floorSurfaceZM: -0.01,
+    });
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.warning).toMatch(/flat solid surface/i);
+  });
 });

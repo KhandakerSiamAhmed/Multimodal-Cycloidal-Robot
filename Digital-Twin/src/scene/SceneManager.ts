@@ -3,11 +3,18 @@ import { OrbitControls } from 'three/examples/jsm/controls/OrbitControls.js';
 import { TransformControls } from 'three/examples/jsm/controls/TransformControls.js';
 import { RoomEnvironment } from 'three/examples/jsm/environments/RoomEnvironment.js';
 import { applyPartMaterial } from './PartMaterials';
+import {
+  OBSTACLE_MAX_SIZE_M,
+  OBSTACLE_MIN_SIZE_M,
+} from '../core/trajectory/ObstacleAvoidance';
 import type {
+  ArmLinkCylinder,
   CameraMode,
   ComponentPlacement,
   JointWorldAxis,
   LocalTransform,
+  ObstacleCubeConfig,
+  ObstacleCubeItem,
   PickPlaceGizmoTarget,
   PickPlacePhase,
   PickPlaceTcpSample,
@@ -62,6 +69,7 @@ export interface IkVisualsParams {
 }
 
 export interface PickPlaceCallbacks {
+  clampPoint?: (kind: 'pick' | 'place', worldPos: Vec3) => Vec3;
   onPickDrag?: (worldPos: Vec3) => void;
   onPickCommit?: (worldPos: Vec3) => void;
   onPlaceDrag?: (worldPos: Vec3) => void;
@@ -79,6 +87,107 @@ export interface PickPlaceVisualsParams {
   currentTimeSec: number;
   planValid: boolean | null;
   blocked: boolean;
+}
+
+export interface ObstacleCallbacks {
+  onObstacleDrag?: (obstacleId: string, patch: Partial<ObstacleCubeConfig>) => void;
+  onObstacleCommit?: (obstacleId: string, patch: Partial<ObstacleCubeConfig>) => void;
+  onObstacleSelect?: (obstacleId: string) => void;
+}
+
+export interface ObstacleVisualsParams {
+  visible: boolean;
+  obstacles: ObstacleCubeItem[];
+  selectedObstacleId: string | null;
+  gizmoTarget: PickPlaceGizmoTarget;
+  blocked: boolean;
+}
+
+interface ObstacleVisualEntry {
+  id: string;
+  transformNode: THREE.Group;
+  cubeMesh: THREE.Mesh;
+  cubeMat: THREE.MeshStandardMaterial;
+  edgesLine: THREE.LineSegments;
+  edgesMat: THREE.LineBasicMaterial;
+  safetyShellGroup: THREE.Group;
+  safetyMesh: THREE.Mesh;
+  safetyMat: THREE.MeshBasicMaterial;
+  contourMat: THREE.LineBasicMaterial;
+  loopXY: THREE.LineLoop;
+  loopXZ: THREE.LineLoop;
+  loopYZ: THREE.LineLoop;
+  footprintLine: THREE.LineLoop;
+  shellKey: string;
+  safetyRadiusM: number;
+}
+
+function buildRoundedBoxGeometry(sizeM: Vec3, radiusM: number): THREE.BufferGeometry {
+  const hx = Math.max(sizeM[0] * 0.5, 0.001);
+  const hy = Math.max(sizeM[1] * 0.5, 0.001);
+  const hz = Math.max(sizeM[2] * 0.5, 0.001);
+  const r = Math.max(radiusM, 0.0005);
+  const geom = new THREE.BoxGeometry(
+    (hx + r) * 2,
+    (hy + r) * 2,
+    (hz + r) * 2,
+    8,
+    8,
+    8,
+  );
+  const pos = geom.getAttribute('position') as THREE.BufferAttribute;
+  for (let i = 0; i < pos.count; i++) {
+    const x = pos.getX(i);
+    const y = pos.getY(i);
+    const z = pos.getZ(i);
+    const cx = Math.max(-hx, Math.min(hx, x));
+    const cy = Math.max(-hy, Math.min(hy, y));
+    const cz = Math.max(-hz, Math.min(hz, z));
+    let dx = x - cx;
+    let dy = y - cy;
+    let dz = z - cz;
+    const len = Math.hypot(dx, dy, dz);
+    if (len > 1e-8) {
+      dx /= len;
+      dy /= len;
+      dz /= len;
+      pos.setXYZ(i, cx + dx * r, cy + dy * r, cz + dz * r);
+    }
+  }
+  pos.needsUpdate = true;
+  geom.computeVertexNormals();
+  geom.computeBoundingSphere();
+  return geom;
+}
+
+function buildRoundedRectLoop(
+  halfA: number,
+  halfB: number,
+  radius: number,
+  plane: 'xy' | 'xz' | 'yz',
+  offsetZ = 0,
+): THREE.BufferGeometry {
+  const arcSteps = 8;
+  const corners: Array<[number, number, number, number]> = [
+    [halfA, halfB, 0, Math.PI * 0.5],
+    [-halfA, halfB, Math.PI * 0.5, Math.PI],
+    [-halfA, -halfB, Math.PI, Math.PI * 1.5],
+    [halfA, -halfB, Math.PI * 1.5, Math.PI * 2],
+  ];
+  const pts: number[] = [];
+  for (const [ca, cb, startAng, endAng] of corners) {
+    for (let i = 0; i <= arcSteps; i++) {
+      const ang = startAng + ((endAng - startAng) * i) / arcSteps;
+      const a = ca + Math.cos(ang) * radius;
+      const b = cb + Math.sin(ang) * radius;
+      if (plane === 'xy') pts.push(a, b, offsetZ);
+      else if (plane === 'xz') pts.push(a, 0, b);
+      else pts.push(0, a, b);
+    }
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(new Float32Array(pts), 3));
+  return geom;
 }
 
 function getPhaseColorHex(phase: PickPlacePhase): number {
@@ -109,6 +218,8 @@ export class SceneManager {
   private readonly controls: OrbitControls;
   private readonly transformControls: TransformControls;
   private readonly transformHelper: THREE.Object3D;
+  private readonly floorSurfaceGroup: THREE.Group;
+  private floorSurfaceZM = -0.01;
   private readonly gridHelper: THREE.GridHelper;
   private readonly axesHelper: THREE.AxesHelper;
   private readonly assemblyRoot: THREE.Group;
@@ -127,6 +238,12 @@ export class SceneManager {
   private readonly placeApproachDot: THREE.Mesh;
   private readonly pickPlacePathLine: THREE.Line;
   private readonly pickPlaceProgressLine: THREE.Line;
+  private readonly obstacleOverlayGroup: THREE.Group;
+  private readonly obstacleVisuals = new Map<string, ObstacleVisualEntry>();
+  private readonly sharedUnitBoxGeom = new THREE.BoxGeometry(1, 1, 1);
+  private readonly sharedUnitEdgesGeom = new THREE.EdgesGeometry(new THREE.BoxGeometry(1, 1, 1));
+  private activeObstacleGizmoId: string | null = null;
+  private readonly linkCylindersGroup: THREE.Group;
   private loadedSceneRoot: THREE.Object3D | null = null;
   private readonly resizeObserver: ResizeObserver;
   private readonly raycaster = new THREE.Raycaster();
@@ -136,12 +253,20 @@ export class SceneManager {
   private isGizmoDragging = false;
   private attachedNodeId: string | null = null;
   private selectedNodeId: string | null = null;
-  private gizmoTargetKind: 'component' | 'ik' | 'pick' | 'place' | null = null;
+  private gizmoTargetKind:
+    | 'component'
+    | 'ik'
+    | 'pick'
+    | 'place'
+    | 'obstacle_move'
+    | 'obstacle_scale'
+    | null = null;
   private nodeMap = new Map<string, THREE.Object3D>();
   private onSelectCallback: ((id: string | null) => void) | null = null;
   private transformCallbacks: TransformCallbacks = {};
   private ikCallbacks: IkCallbacks = {};
   private pickPlaceCallbacks: PickPlaceCallbacks = {};
+  private obstacleCallbacks: ObstacleCallbacks = {};
   private originalEmissives = new Map<
     THREE.MeshStandardMaterial,
     { albedo: number; color: number; intensity: number }
@@ -211,11 +336,57 @@ export class SceneManager {
           const p = this.ikTargetMarker.position;
           this.ikCallbacks.onTargetCommit?.([p.x, p.y, p.z]);
         } else if (this.gizmoTargetKind === 'pick') {
-          const p = this.pickMarker.position;
-          this.pickPlaceCallbacks.onPickCommit?.([p.x, p.y, p.z]);
+          const rawPos: Vec3 = [
+            this.pickMarker.position.x,
+            this.pickMarker.position.y,
+            this.pickMarker.position.z,
+          ];
+          const finalPos = this.pickPlaceCallbacks.clampPoint
+            ? this.pickPlaceCallbacks.clampPoint('pick', rawPos)
+            : rawPos;
+          this.pickMarker.position.set(finalPos[0], finalPos[1], finalPos[2]);
+          this.syncDropLine(this.pickDropLine, this.pickMarker.position);
+          this.pickPlaceCallbacks.onPickCommit?.(finalPos);
         } else if (this.gizmoTargetKind === 'place') {
-          const p = this.placeMarker.position;
-          this.pickPlaceCallbacks.onPlaceCommit?.([p.x, p.y, p.z]);
+          const rawPos: Vec3 = [
+            this.placeMarker.position.x,
+            this.placeMarker.position.y,
+            this.placeMarker.position.z,
+          ];
+          const finalPos = this.pickPlaceCallbacks.clampPoint
+            ? this.pickPlaceCallbacks.clampPoint('place', rawPos)
+            : rawPos;
+          this.placeMarker.position.set(finalPos[0], finalPos[1], finalPos[2]);
+          this.syncDropLine(this.placeDropLine, this.placeMarker.position);
+          this.pickPlaceCallbacks.onPlaceCommit?.(finalPos);
+        } else if (this.gizmoTargetKind === 'obstacle_move' && this.activeObstacleGizmoId) {
+          const entry = this.obstacleVisuals.get(this.activeObstacleGizmoId);
+          if (entry) {
+            const p = entry.transformNode.position;
+            this.syncObstacleEntryPosition(entry, p.x, p.y, p.z);
+            this.obstacleCallbacks.onObstacleCommit?.(entry.id, {
+              centerWorld: [p.x, p.y, p.z],
+            });
+          }
+        } else if (this.gizmoTargetKind === 'obstacle_scale' && this.activeObstacleGizmoId) {
+          const entry = this.obstacleVisuals.get(this.activeObstacleGizmoId);
+          if (entry) {
+            const sx = Math.max(
+              OBSTACLE_MIN_SIZE_M,
+              Math.min(OBSTACLE_MAX_SIZE_M, Math.abs(entry.transformNode.scale.x)),
+            );
+            const sy = Math.max(
+              OBSTACLE_MIN_SIZE_M,
+              Math.min(OBSTACLE_MAX_SIZE_M, Math.abs(entry.transformNode.scale.y)),
+            );
+            const sz = Math.max(
+              OBSTACLE_MIN_SIZE_M,
+              Math.min(OBSTACLE_MAX_SIZE_M, Math.abs(entry.transformNode.scale.z)),
+            );
+            entry.transformNode.scale.set(sx, sy, sz);
+            this.rebuildObstacleEntryShell(entry, [sx, sy, sz], entry.safetyRadiusM);
+            this.obstacleCallbacks.onObstacleCommit?.(entry.id, { sizeM: [sx, sy, sz] });
+          }
         } else if (this.attachedNodeId && this.transformControls.object) {
           this.transformCallbacks.onCommit?.(
             this.attachedNodeId,
@@ -231,11 +402,61 @@ export class SceneManager {
         const p = this.ikTargetMarker.position;
         this.ikCallbacks.onTargetDrag?.([p.x, p.y, p.z]);
       } else if (this.gizmoTargetKind === 'pick') {
-        const p = this.pickMarker.position;
-        this.pickPlaceCallbacks.onPickDrag?.([p.x, p.y, p.z]);
+        const rawPos: Vec3 = [
+          this.pickMarker.position.x,
+          this.pickMarker.position.y,
+          this.pickMarker.position.z,
+        ];
+        const finalPos = this.pickPlaceCallbacks.clampPoint
+          ? this.pickPlaceCallbacks.clampPoint('pick', rawPos)
+          : rawPos;
+        if (this.pickPlaceCallbacks.clampPoint) {
+          this.pickMarker.position.set(finalPos[0], finalPos[1], finalPos[2]);
+        }
+        this.syncDropLine(this.pickDropLine, this.pickMarker.position);
+        this.pickPlaceCallbacks.onPickDrag?.(finalPos);
       } else if (this.gizmoTargetKind === 'place') {
-        const p = this.placeMarker.position;
-        this.pickPlaceCallbacks.onPlaceDrag?.([p.x, p.y, p.z]);
+        const rawPos: Vec3 = [
+          this.placeMarker.position.x,
+          this.placeMarker.position.y,
+          this.placeMarker.position.z,
+        ];
+        const finalPos = this.pickPlaceCallbacks.clampPoint
+          ? this.pickPlaceCallbacks.clampPoint('place', rawPos)
+          : rawPos;
+        if (this.pickPlaceCallbacks.clampPoint) {
+          this.placeMarker.position.set(finalPos[0], finalPos[1], finalPos[2]);
+        }
+        this.syncDropLine(this.placeDropLine, this.placeMarker.position);
+        this.pickPlaceCallbacks.onPlaceDrag?.(finalPos);
+      } else if (this.gizmoTargetKind === 'obstacle_move' && this.activeObstacleGizmoId) {
+        const entry = this.obstacleVisuals.get(this.activeObstacleGizmoId);
+        if (entry) {
+          const p = entry.transformNode.position;
+          this.syncObstacleEntryPosition(entry, p.x, p.y, p.z);
+          this.obstacleCallbacks.onObstacleDrag?.(entry.id, {
+            centerWorld: [p.x, p.y, p.z],
+          });
+        }
+      } else if (this.gizmoTargetKind === 'obstacle_scale' && this.activeObstacleGizmoId) {
+        const entry = this.obstacleVisuals.get(this.activeObstacleGizmoId);
+        if (entry) {
+          const sx = Math.max(
+            OBSTACLE_MIN_SIZE_M,
+            Math.min(OBSTACLE_MAX_SIZE_M, Math.abs(entry.transformNode.scale.x)),
+          );
+          const sy = Math.max(
+            OBSTACLE_MIN_SIZE_M,
+            Math.min(OBSTACLE_MAX_SIZE_M, Math.abs(entry.transformNode.scale.y)),
+          );
+          const sz = Math.max(
+            OBSTACLE_MIN_SIZE_M,
+            Math.min(OBSTACLE_MAX_SIZE_M, Math.abs(entry.transformNode.scale.z)),
+          );
+          entry.transformNode.scale.set(sx, sy, sz);
+          this.rebuildObstacleEntryShell(entry, [sx, sy, sz], entry.safetyRadiusM);
+          this.obstacleCallbacks.onObstacleDrag?.(entry.id, { sizeM: [sx, sy, sz] });
+        }
       } else if (this.attachedNodeId && this.transformControls.object) {
         this.transformCallbacks.onLive?.(
           this.attachedNodeId,
@@ -257,9 +478,39 @@ export class SceneManager {
     fillLight.position.set(-1.6, 1.4, 1.0);
     this.scene.add(fillLight);
 
-    // 1.0 m x 1.0 m ground grid with 20 divisions -> 50 mm cells on the XY plane (Z = 0)
+    // Flat solid surface slab directly under the robot base (top face at floorSurfaceZM)
+    const slabThickness = 0.018;
+    this.floorSurfaceGroup = new THREE.Group();
+    this.floorSurfaceGroup.name = 'SolidFloorSurface';
+    this.floorSurfaceGroup.userData.isFloorSurface = true;
+    const slabGeom = new THREE.BoxGeometry(1.4, 1.4, slabThickness);
+    const slabMat = new THREE.MeshStandardMaterial({
+      color: 0x1b1e24,
+      roughness: 0.86,
+      metalness: 0.08,
+    });
+    const slabMesh = new THREE.Mesh(slabGeom, slabMat);
+    slabMesh.position.z = -slabThickness * 0.5;
+    slabMesh.userData.isFloorSurface = true;
+    this.floorSurfaceGroup.add(slabMesh);
+
+    const rimGeom = new THREE.EdgesGeometry(slabGeom);
+    const rimMat = new THREE.LineBasicMaterial({
+      color: 0x333944,
+      transparent: true,
+      opacity: 0.75,
+    });
+    const rimLines = new THREE.LineSegments(rimGeom, rimMat);
+    rimLines.position.z = -slabThickness * 0.5;
+    rimLines.userData.isFloorSurface = true;
+    this.floorSurfaceGroup.add(rimLines);
+    this.floorSurfaceGroup.position.z = this.floorSurfaceZM;
+    this.scene.add(this.floorSurfaceGroup);
+
+    // 1.0 m x 1.0 m ground grid with 20 divisions -> 50 mm cells resting on top of the solid floor
     this.gridHelper = new THREE.GridHelper(1.0, 20, 0x30343d, 0x1d2026);
     this.gridHelper.rotation.x = Math.PI / 2;
+    this.gridHelper.position.z = this.floorSurfaceZM + 0.0005;
     this.scene.add(this.gridHelper);
 
     // World origin axes (X red, Y green, Z blue = up)
@@ -448,6 +699,18 @@ export class SceneManager {
 
     this.scene.add(this.pickPlaceOverlayGroup);
 
+    // Overlay group managing any number of movable/scalable obstacle cubes + sibling rounded shells
+    this.obstacleOverlayGroup = new THREE.Group();
+    this.obstacleOverlayGroup.name = 'ObstacleOverlayGroup';
+    this.obstacleOverlayGroup.visible = false;
+    this.scene.add(this.obstacleOverlayGroup);
+
+    // Overlay group rendering translucent safety cylinders wrapping each arm link
+    this.linkCylindersGroup = new THREE.Group();
+    this.linkCylindersGroup.name = 'LinkSafetyCylindersGroup';
+    this.linkCylindersGroup.visible = false;
+    this.scene.add(this.linkCylindersGroup);
+
     this.renderer.domElement.addEventListener('pointerdown', this.handlePointerDown);
     this.renderer.domElement.addEventListener('pointerup', this.handlePointerUp);
 
@@ -473,6 +736,347 @@ export class SceneManager {
     this.pickPlaceCallbacks = callbacks;
   }
 
+  private clearLinkCylinders(): void {
+    this.linkCylindersGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh) {
+        obj.geometry?.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) m?.dispose();
+      }
+    });
+    while (this.linkCylindersGroup.children.length > 0) {
+      this.linkCylindersGroup.remove(this.linkCylindersGroup.children[0]);
+    }
+  }
+
+  setLinkCylinderVisuals(
+    cylinders: Array<ArmLinkCylinder & { clear: boolean }>,
+    visible: boolean,
+  ): void {
+    this.clearLinkCylinders();
+    this.linkCylindersGroup.visible = visible && cylinders.length > 0;
+    if (!this.linkCylindersGroup.visible) return;
+
+    const up = new THREE.Vector3(0, 1, 0);
+    for (const cyl of cylinders) {
+      const a = new THREE.Vector3(cyl.a[0], cyl.a[1], cyl.a[2]);
+      const b = new THREE.Vector3(cyl.b[0], cyl.b[1], cyl.b[2]);
+      const delta = b.clone().sub(a);
+      const len = delta.length();
+      if (len < 1e-4) continue;
+      const mid = a.clone().addScaledVector(delta, 0.5);
+      const dir = delta.normalize();
+      const colorHex = cyl.clear ? 0x22d3ee : 0xef4444;
+
+      const group = new THREE.Group();
+      group.position.copy(mid);
+      group.quaternion.setFromUnitVectors(up, dir);
+
+      const shellMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: cyl.clear ? 0.14 : 0.26,
+        depthWrite: false,
+      });
+      const capMesh = new THREE.Mesh(
+        new THREE.CapsuleGeometry(cyl.radiusM, Math.max(len, 0.001), 6, 16),
+        shellMat,
+      );
+      capMesh.renderOrder = 990;
+      group.add(capMesh);
+
+      const ringMat = new THREE.MeshBasicMaterial({
+        color: colorHex,
+        transparent: true,
+        opacity: cyl.clear ? 0.45 : 0.72,
+        depthWrite: false,
+      });
+      const ringGeom = new THREE.TorusGeometry(cyl.radiusM, 0.0009, 6, 24);
+      const ringTop = new THREE.Mesh(ringGeom, ringMat);
+      ringTop.rotation.x = Math.PI / 2;
+      ringTop.position.y = len * 0.5;
+      ringTop.renderOrder = 991;
+      const ringBot = new THREE.Mesh(ringGeom.clone(), ringMat.clone());
+      ringBot.rotation.x = Math.PI / 2;
+      ringBot.position.y = -len * 0.5;
+      ringBot.renderOrder = 991;
+      group.add(ringTop, ringBot);
+
+      this.linkCylindersGroup.add(group);
+    }
+  }
+
+  setObstacleCallbacks(callbacks: ObstacleCallbacks): void {
+    this.obstacleCallbacks = callbacks;
+  }
+
+  private createObstacleEntry(id: string): ObstacleVisualEntry {
+    const transformNode = new THREE.Group();
+    transformNode.name = `ObstacleCubeNode_${id}`;
+
+    const cubeMat = new THREE.MeshStandardMaterial({
+      color: 0xef4444,
+      roughness: 0.45,
+      metalness: 0.15,
+      transparent: true,
+      opacity: 0.58,
+    });
+    const cubeMesh = new THREE.Mesh(this.sharedUnitBoxGeom, cubeMat);
+    cubeMesh.renderOrder = 994;
+    cubeMesh.userData.obstacleId = id;
+    transformNode.add(cubeMesh);
+
+    const edgesMat = new THREE.LineBasicMaterial({
+      color: 0xfca5a5,
+      transparent: true,
+      opacity: 0.95,
+    });
+    const edgesLine = new THREE.LineSegments(this.sharedUnitEdgesGeom, edgesMat);
+    edgesLine.renderOrder = 995;
+    transformNode.add(edgesLine);
+    this.obstacleOverlayGroup.add(transformNode);
+
+    // Sibling safety shell so TransformControls scale never distorts Euclidean safety radius
+    const safetyShellGroup = new THREE.Group();
+    safetyShellGroup.name = `ObstacleSafetyShell_${id}`;
+    const safetyMat = new THREE.MeshBasicMaterial({
+      color: 0xf97316,
+      transparent: true,
+      opacity: 0.13,
+      depthWrite: false,
+      side: THREE.FrontSide,
+    });
+    const safetyMesh = new THREE.Mesh(new THREE.BufferGeometry(), safetyMat);
+    safetyMesh.renderOrder = 992;
+    safetyShellGroup.add(safetyMesh);
+
+    const contourMat = new THREE.LineBasicMaterial({
+      color: 0xfb923c,
+      transparent: true,
+      opacity: 0.52,
+      depthWrite: false,
+    });
+    const loopXY = new THREE.LineLoop(new THREE.BufferGeometry(), contourMat);
+    const loopXZ = new THREE.LineLoop(new THREE.BufferGeometry(), contourMat);
+    const loopYZ = new THREE.LineLoop(new THREE.BufferGeometry(), contourMat);
+    loopXY.renderOrder = 993;
+    loopXZ.renderOrder = 993;
+    loopYZ.renderOrder = 993;
+    safetyShellGroup.add(loopXY, loopXZ, loopYZ);
+    this.obstacleOverlayGroup.add(safetyShellGroup);
+
+    const footprintLine = new THREE.LineLoop(new THREE.BufferGeometry(), contourMat);
+    footprintLine.renderOrder = 991;
+    this.obstacleOverlayGroup.add(footprintLine);
+
+    return {
+      id,
+      transformNode,
+      cubeMesh,
+      cubeMat,
+      edgesLine,
+      edgesMat,
+      safetyShellGroup,
+      safetyMesh,
+      safetyMat,
+      contourMat,
+      loopXY,
+      loopXZ,
+      loopYZ,
+      footprintLine,
+      shellKey: '',
+      safetyRadiusM: 0.035,
+    };
+  }
+
+  private disposeObstacleEntry(entry: ObstacleVisualEntry): void {
+    if (this.transformControls.object === entry.transformNode) {
+      this.transformControls.detach();
+      this.gizmoTargetKind = null;
+      this.activeObstacleGizmoId = null;
+    }
+    this.obstacleOverlayGroup.remove(
+      entry.transformNode,
+      entry.safetyShellGroup,
+      entry.footprintLine,
+    );
+    entry.cubeMat.dispose();
+    entry.edgesMat.dispose();
+    entry.safetyMesh.geometry.dispose();
+    entry.safetyMat.dispose();
+    entry.contourMat.dispose();
+    entry.loopXY.geometry.dispose();
+    entry.loopXZ.geometry.dispose();
+    entry.loopYZ.geometry.dispose();
+    entry.footprintLine.geometry.dispose();
+  }
+
+  private syncDropLine(line: THREE.Line, markerPos: THREE.Vector3): void {
+    const attr = line.geometry.getAttribute('position') as THREE.BufferAttribute;
+    attr.setXYZ(0, markerPos.x, markerPos.y, this.floorSurfaceZM);
+    attr.setXYZ(1, markerPos.x, markerPos.y, markerPos.z);
+    attr.needsUpdate = true;
+    line.geometry.computeBoundingSphere();
+  }
+
+  setFloorSurfaceZ(zM: number): void {
+    if (!Number.isFinite(zM)) return;
+    this.floorSurfaceZM = zM;
+    this.floorSurfaceGroup.position.z = zM;
+    this.gridHelper.position.z = zM + 0.0005;
+    for (const entry of this.obstacleVisuals.values()) {
+      entry.footprintLine.position.z = zM + 0.001;
+    }
+    this.syncDropLine(this.pickDropLine, this.pickMarker.position);
+    this.syncDropLine(this.placeDropLine, this.placeMarker.position);
+  }
+
+  private syncObstacleEntryPosition(
+    entry: ObstacleVisualEntry,
+    x: number,
+    y: number,
+    z: number,
+  ): void {
+    entry.safetyShellGroup.position.set(x, y, z);
+    entry.footprintLine.position.set(x, y, this.floorSurfaceZM + 0.001);
+  }
+
+  private rebuildObstacleEntryShell(
+    entry: ObstacleVisualEntry,
+    sizeM: Vec3,
+    radiusM: number,
+  ): void {
+    const key = `${sizeM[0].toFixed(4)}|${sizeM[1].toFixed(4)}|${sizeM[2].toFixed(4)}|${radiusM.toFixed(4)}`;
+    if (key === entry.shellKey) return;
+    entry.shellKey = key;
+
+    const prevShell = entry.safetyMesh.geometry;
+    entry.safetyMesh.geometry = buildRoundedBoxGeometry(sizeM, radiusM);
+    prevShell.dispose();
+
+    const hx = Math.max(sizeM[0] * 0.5, 0.001);
+    const hy = Math.max(sizeM[1] * 0.5, 0.001);
+    const hz = Math.max(sizeM[2] * 0.5, 0.001);
+
+    const prevXY = entry.loopXY.geometry;
+    entry.loopXY.geometry = buildRoundedRectLoop(hx, hy, radiusM, 'xy', 0);
+    prevXY.dispose();
+
+    const prevXZ = entry.loopXZ.geometry;
+    entry.loopXZ.geometry = buildRoundedRectLoop(hx, hz, radiusM, 'xz');
+    prevXZ.dispose();
+
+    const prevYZ = entry.loopYZ.geometry;
+    entry.loopYZ.geometry = buildRoundedRectLoop(hy, hz, radiusM, 'yz');
+    prevYZ.dispose();
+
+    const prevFoot = entry.footprintLine.geometry;
+    entry.footprintLine.geometry = buildRoundedRectLoop(hx, hy, radiusM, 'xy', 0);
+    prevFoot.dispose();
+  }
+
+  setObstacleVisuals(params: ObstacleVisualsParams): void {
+    const { visible, obstacles, selectedObstacleId, gizmoTarget, blocked } = params;
+    const enabledList = visible ? obstacles.filter((o) => o.enabled) : [];
+    this.obstacleOverlayGroup.visible = visible && enabledList.length > 0;
+
+    // Remove deleted cubes
+    const activeIds = new Set(obstacles.map((o) => o.id));
+    for (const [id, entry] of Array.from(this.obstacleVisuals.entries())) {
+      if (!activeIds.has(id)) {
+        this.disposeObstacleEntry(entry);
+        this.obstacleVisuals.delete(id);
+      }
+    }
+
+    // Create/update each cube
+    for (const obs of obstacles) {
+      let entry = this.obstacleVisuals.get(obs.id);
+      if (!entry) {
+        entry = this.createObstacleEntry(obs.id);
+        this.obstacleVisuals.set(obs.id, entry);
+      }
+      entry.safetyRadiusM = obs.safetyRadiusM;
+      const showThis = visible && obs.enabled;
+      entry.transformNode.visible = showThis;
+      entry.safetyShellGroup.visible = showThis;
+      entry.footprintLine.visible = showThis;
+      if (!showThis) continue;
+
+      const isDraggingThis =
+        this.isGizmoDragging &&
+        this.activeObstacleGizmoId === obs.id &&
+        (this.gizmoTargetKind === 'obstacle_move' ||
+          this.gizmoTargetKind === 'obstacle_scale');
+      if (!isDraggingThis) {
+        entry.transformNode.position.set(
+          obs.centerWorld[0],
+          obs.centerWorld[1],
+          obs.centerWorld[2],
+        );
+        entry.transformNode.scale.set(obs.sizeM[0], obs.sizeM[1], obs.sizeM[2]);
+        this.syncObstacleEntryPosition(
+          entry,
+          obs.centerWorld[0],
+          obs.centerWorld[1],
+          obs.centerWorld[2],
+        );
+        this.rebuildObstacleEntryShell(entry, obs.sizeM, obs.safetyRadiusM);
+      }
+
+      const isSelected = obs.id === selectedObstacleId;
+      if (blocked) {
+        entry.safetyMat.color.setHex(0xef4444);
+        entry.safetyMat.opacity = isSelected ? 0.24 : 0.16;
+        entry.contourMat.color.setHex(0xf87171);
+        entry.edgesMat.color.setHex(isSelected ? 0xfef08a : 0xfecaca);
+      } else {
+        entry.safetyMat.color.setHex(0xf97316);
+        entry.safetyMat.opacity = isSelected ? 0.16 : 0.1;
+        entry.contourMat.color.setHex(isSelected ? 0xfb923c : 0xea580c);
+        entry.edgesMat.color.setHex(isSelected ? 0xfef08a : 0xfca5a5);
+      }
+    }
+
+    const selEntry = selectedObstacleId ? this.obstacleVisuals.get(selectedObstacleId) : undefined;
+    if (
+      visible &&
+      selEntry &&
+      selEntry.transformNode.visible &&
+      gizmoTarget === 'obstacle_move'
+    ) {
+      this.transformControls.setMode('translate');
+      this.transformControls.setSpace('world');
+      if (this.transformControls.object !== selEntry.transformNode) {
+        this.transformControls.attach(selEntry.transformNode);
+      }
+      this.gizmoTargetKind = 'obstacle_move';
+      this.activeObstacleGizmoId = selEntry.id;
+      this.attachedNodeId = null;
+    } else if (
+      visible &&
+      selEntry &&
+      selEntry.transformNode.visible &&
+      gizmoTarget === 'obstacle_scale'
+    ) {
+      this.transformControls.setMode('scale');
+      this.transformControls.setSpace('local');
+      if (this.transformControls.object !== selEntry.transformNode) {
+        this.transformControls.attach(selEntry.transformNode);
+      }
+      this.gizmoTargetKind = 'obstacle_scale';
+      this.activeObstacleGizmoId = selEntry.id;
+      this.attachedNodeId = null;
+    } else if (
+      this.gizmoTargetKind === 'obstacle_move' ||
+      this.gizmoTargetKind === 'obstacle_scale'
+    ) {
+      this.transformControls.detach();
+      this.gizmoTargetKind = null;
+      this.activeObstacleGizmoId = null;
+    }
+  }
+
   setPickPlaceVisuals(params: PickPlaceVisualsParams): void {
     const {
       visible,
@@ -496,23 +1100,8 @@ export class SceneManager {
         this.placeMarker.position.set(placeWorld[0], placeWorld[1], placeWorld[2]);
       }
 
-      const pPos = this.pickMarker.position;
-      const pickDropAttr = this.pickDropLine.geometry.getAttribute(
-        'position',
-      ) as THREE.BufferAttribute;
-      pickDropAttr.setXYZ(0, pPos.x, pPos.y, 0);
-      pickDropAttr.setXYZ(1, pPos.x, pPos.y, pPos.z);
-      pickDropAttr.needsUpdate = true;
-      this.pickDropLine.geometry.computeBoundingSphere();
-
-      const lPos = this.placeMarker.position;
-      const placeDropAttr = this.placeDropLine.geometry.getAttribute(
-        'position',
-      ) as THREE.BufferAttribute;
-      placeDropAttr.setXYZ(0, lPos.x, lPos.y, 0);
-      placeDropAttr.setXYZ(1, lPos.x, lPos.y, lPos.z);
-      placeDropAttr.needsUpdate = true;
-      this.placeDropLine.geometry.computeBoundingSphere();
+      this.syncDropLine(this.pickDropLine, this.pickMarker.position);
+      this.syncDropLine(this.placeDropLine, this.placeMarker.position);
 
       if (pickApproachWorld) {
         this.pickApproachDot.visible = true;
@@ -683,7 +1272,9 @@ export class SceneManager {
     if (
       this.gizmoTargetKind === 'ik' ||
       this.gizmoTargetKind === 'pick' ||
-      this.gizmoTargetKind === 'place'
+      this.gizmoTargetKind === 'place' ||
+      this.gizmoTargetKind === 'obstacle_move' ||
+      this.gizmoTargetKind === 'obstacle_scale'
     ) {
       return;
     }
@@ -1018,6 +1609,25 @@ export class SceneManager {
     this.pointerNdc.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
 
     this.raycaster.setFromCamera(this.pointerNdc, this.activeCamera);
+
+    // Clicking a solid obstacle cube mesh (never translucent safety shells) selects that cube
+    if (this.obstacleOverlayGroup.visible && this.obstacleCallbacks.onObstacleSelect) {
+      const cubeMeshes: THREE.Mesh[] = [];
+      for (const entry of this.obstacleVisuals.values()) {
+        if (entry.transformNode.visible) cubeMeshes.push(entry.cubeMesh);
+      }
+      if (cubeMeshes.length > 0) {
+        const obsHits = this.raycaster.intersectObjects(cubeMeshes, false);
+        if (obsHits.length > 0) {
+          const obsId = obsHits[0].object.userData?.obstacleId;
+          if (typeof obsId === 'string' && obsId) {
+            this.obstacleCallbacks.onObstacleSelect(obsId);
+            return;
+          }
+        }
+      }
+    }
+
     const hits = this.raycaster.intersectObject(this.assemblyRoot, true);
     for (const hit of hits) {
       if (!isHierarchyVisible(hit.object)) continue;
@@ -1204,6 +1814,21 @@ export class SceneManager {
         for (const m of mats) m?.dispose();
       }
     });
+    for (const entry of Array.from(this.obstacleVisuals.values())) {
+      this.disposeObstacleEntry(entry);
+    }
+    this.obstacleVisuals.clear();
+    this.sharedUnitBoxGeom.dispose();
+    this.sharedUnitEdgesGeom.dispose();
+    this.clearLinkCylinders();
+    this.floorSurfaceGroup.traverse((obj) => {
+      if (obj instanceof THREE.Mesh || obj instanceof THREE.LineSegments) {
+        obj.geometry?.dispose();
+        const mats = Array.isArray(obj.material) ? obj.material : [obj.material];
+        for (const m of mats) m?.dispose();
+      }
+    });
+    this.scene.remove(this.floorSurfaceGroup);
     this.clearHighlights();
     this.clearAssembly();
     this.scene.environment = null;

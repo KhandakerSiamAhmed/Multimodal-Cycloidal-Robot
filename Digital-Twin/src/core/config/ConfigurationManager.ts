@@ -8,6 +8,12 @@ import {
   createCadDefaultTransmissions,
   createDefaultJointsForAssembly,
 } from '../kinematics/KinematicsEngine';
+import {
+  DEFAULT_LINK_CYLINDER_RADIUS_M,
+  MAX_LINK_CYLINDER_RADIUS_M,
+  MIN_LINK_CYLINDER_RADIUS_M,
+  sanitizeObstacleCube,
+} from '../trajectory/ObstacleAvoidance';
 import type {
   AppConfiguration,
   AssemblyRelationship,
@@ -17,6 +23,8 @@ import type {
   JointDef,
   JointId,
   MotionProfileType,
+  ObstacleCubeConfig,
+  ObstacleCubeItem,
   TransmissionDef,
   Vec3,
 } from '../types';
@@ -36,6 +44,10 @@ export interface PickPlaceSessionState {
   loop: boolean;
   profileType: MotionProfileType;
   motorMaxRpmLimits: Record<JointId, number>;
+  obstacle?: ObstacleCubeConfig;
+  obstacles?: ObstacleCubeItem[];
+  selectedObstacleId?: string | null;
+  linkCylinderRadiusM?: number;
 }
 
 const JOINT_IDS: JointId[] = ['J1', 'J2', 'J3', 'J4'];
@@ -505,6 +517,85 @@ export function loadPickPlaceSession(): PickPlaceSessionState | null {
       if (typeof val !== 'number' || !Number.isFinite(val)) return null;
       motorMaxRpmLimits[jid] = Math.max(5, Math.min(600, val));
     }
+    let obstacle: ObstacleCubeConfig | undefined;
+    if (obj.obstacle && typeof obj.obstacle === 'object' && !Array.isArray(obj.obstacle)) {
+      const obs = obj.obstacle as Record<string, unknown>;
+      if (
+        typeof obs.enabled === 'boolean' &&
+        isValidVec3(obs.centerWorld) &&
+        isValidVec3(obs.sizeM) &&
+        typeof obs.safetyRadiusM === 'number' &&
+        Number.isFinite(obs.safetyRadiusM)
+      ) {
+        obstacle = sanitizeObstacleCube({
+          enabled: obs.enabled,
+          centerWorld: [obs.centerWorld[0], obs.centerWorld[1], obs.centerWorld[2]],
+          sizeM: [obs.sizeM[0], obs.sizeM[1], obs.sizeM[2]],
+          safetyRadiusM: obs.safetyRadiusM,
+          linkCylinderRadiusM:
+            typeof obs.linkCylinderRadiusM === 'number' &&
+            Number.isFinite(obs.linkCylinderRadiusM)
+              ? obs.linkCylinderRadiusM
+              : undefined,
+        });
+      }
+    }
+    let linkCylinderRadiusM: number | undefined;
+    if (typeof obj.linkCylinderRadiusM === 'number' && Number.isFinite(obj.linkCylinderRadiusM)) {
+      linkCylinderRadiusM = Math.max(
+        MIN_LINK_CYLINDER_RADIUS_M,
+        Math.min(MAX_LINK_CYLINDER_RADIUS_M, obj.linkCylinderRadiusM),
+      );
+    }
+
+    let obstacles: ObstacleCubeItem[] | undefined;
+    if (Array.isArray(obj.obstacles)) {
+      const parsed: ObstacleCubeItem[] = [];
+      for (let i = 0; i < obj.obstacles.length; i++) {
+        const raw = obj.obstacles[i];
+        if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
+        const obs = raw as Record<string, unknown>;
+        if (
+          typeof obs.enabled !== 'boolean' ||
+          !isValidVec3(obs.centerWorld) ||
+          !isValidVec3(obs.sizeM) ||
+          typeof obs.safetyRadiusM !== 'number' ||
+          !Number.isFinite(obs.safetyRadiusM)
+        ) {
+          continue;
+        }
+        const id =
+          typeof obs.id === 'string' && obs.id.trim() ? obs.id.trim() : `obs_${i + 1}`;
+        const name =
+          typeof obs.name === 'string' && obs.name.trim() ? obs.name.trim() : `Cube ${i + 1}`;
+        const san = sanitizeObstacleCube({
+          id,
+          name,
+          enabled: obs.enabled,
+          centerWorld: [obs.centerWorld[0], obs.centerWorld[1], obs.centerWorld[2]],
+          sizeM: [obs.sizeM[0], obs.sizeM[1], obs.sizeM[2]],
+          safetyRadiusM: obs.safetyRadiusM,
+          linkCylinderRadiusM:
+            typeof obs.linkCylinderRadiusM === 'number' &&
+            Number.isFinite(obs.linkCylinderRadiusM)
+              ? obs.linkCylinderRadiusM
+              : (linkCylinderRadiusM ?? DEFAULT_LINK_CYLINDER_RADIUS_M),
+        });
+        parsed.push({ ...san, id, name });
+      }
+      obstacles = parsed;
+    } else if (obstacle) {
+      // Legacy single-obstacle migration
+      obstacles = [{ ...obstacle, id: 'obs_1', name: 'Cube 1' }];
+    }
+
+    const selectedObstacleId =
+      typeof obj.selectedObstacleId === 'string' && obj.selectedObstacleId.trim()
+        ? obj.selectedObstacleId.trim()
+        : obstacles && obstacles.length > 0
+          ? obstacles[0].id
+          : null;
+
     return {
       pickPointWorld: [obj.pickPointWorld[0], obj.pickPointWorld[1], obj.pickPointWorld[2]],
       placePointWorld: [obj.placePointWorld[0], obj.placePointWorld[1], obj.placePointWorld[2]],
@@ -515,6 +606,11 @@ export function loadPickPlaceSession(): PickPlaceSessionState | null {
       loop: obj.loop,
       profileType: obj.profileType,
       motorMaxRpmLimits,
+      obstacle,
+      obstacles,
+      selectedObstacleId,
+      linkCylinderRadiusM:
+        linkCylinderRadiusM ?? obstacle?.linkCylinderRadiusM ?? DEFAULT_LINK_CYLINDER_RADIUS_M,
     };
   } catch {
     return null;

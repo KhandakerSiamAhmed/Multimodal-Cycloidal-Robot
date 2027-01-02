@@ -13,6 +13,7 @@ import { ConfirmDialog } from './ConfirmDialog';
 import { IconClose, IconEye, IconEyeOff, IconLock, IconUnlock } from './Icons';
 
 interface PropertiesPanelProps {
+  widthPx?: number;
   onClose?: () => void;
 }
 
@@ -100,7 +101,7 @@ function Vec3Inputs({ values, step, disabled, onCommit }: Vec3InputsProps) {
   );
 }
 
-export function PropertiesPanel({ onClose }: PropertiesPanelProps) {
+export function PropertiesPanel({ widthPx, onClose }: PropertiesPanelProps) {
   const selectedId = useAppStore((s) => s.selectedComponentId);
   const components = useAppStore((s) => s.components);
   const rootIds = useAppStore((s) => s.rootComponentIds);
@@ -160,7 +161,10 @@ export function PropertiesPanel({ onClose }: PropertiesPanelProps) {
 
   if (!comp) {
     return (
-      <aside className="panel panel-right">
+      <aside
+        className="panel panel-right"
+        style={widthPx != null ? { width: `${widthPx}px` } : undefined}
+      >
         <div className="panel-header">
           <span className="panel-header-title">Inspector</span>
           {onClose && (
@@ -267,7 +271,10 @@ export function PropertiesPanel({ onClose }: PropertiesPanelProps) {
   };
 
   return (
-    <aside className="panel panel-right">
+    <aside
+      className="panel panel-right"
+      style={widthPx != null ? { width: `${widthPx}px` } : undefined}
+    >
       <div className="panel-header">
         <span className="panel-header-title">Inspector</span>
         {onClose && (

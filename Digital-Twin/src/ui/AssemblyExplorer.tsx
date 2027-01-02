@@ -21,10 +21,11 @@ const DEFAULT_EXPANDED = new Set([
 ]);
 
 interface AssemblyExplorerProps {
+  widthPx?: number;
   onClose?: () => void;
 }
 
-export function AssemblyExplorer({ onClose }: AssemblyExplorerProps) {
+export function AssemblyExplorer({ widthPx, onClose }: AssemblyExplorerProps) {
   const cadStatus = useAppStore((s) => s.cadStatus);
   const cadError = useAppStore((s) => s.cadError);
   const rootIds = useAppStore((s) => s.rootComponentIds);
@@ -191,7 +192,10 @@ export function AssemblyExplorer({ onClose }: AssemblyExplorerProps) {
   };
 
   return (
-    <aside className="panel panel-left">
+    <aside
+      className="panel panel-left"
+      style={widthPx != null ? { width: `${widthPx}px` } : undefined}
+    >
       <div className="panel-header">
         <span className="panel-header-title">
           Assembly{cadStatus === 'loaded' ? <span className="panel-count">{partCount}</span> : null}

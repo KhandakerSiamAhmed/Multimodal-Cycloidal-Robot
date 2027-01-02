@@ -1382,4 +1382,265 @@ describe('rev_C 4-DOF + J4 gripper holder store integration', () => {
     expect(useAppStore.getState().joints.J1.motorAngleRad).toBe(stoppedMotors.J1);
     expect(useAppStore.getState().joints.J2.motorAngleRad).toBe(stoppedMotors.J2);
   });
+
+  it('manages obstacle cube state, gizmo mutual exclusion, auto-regen, and reset', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    expect(useAppStore.getState().pickPlaceObstacle.enabled).toBe(true);
+
+    // Gizmo mutual exclusion
+    useAppStore.getState().setPickPlaceGizmoTarget('obstacle_move');
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('obstacle_move');
+    expect(useAppStore.getState().ikEnabled).toBe(false);
+    useAppStore.getState().setPickPlaceGizmoTarget('obstacle_scale');
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('obstacle_scale');
+    useAppStore.getState().setPickPlaceGizmoTarget('pick');
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('pick');
+    useAppStore.getState().setPickPlaceGizmoTarget('obstacle_move');
+    useAppStore.getState().setIkEnabled(true);
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('none');
+    useAppStore.getState().setMotionTab('path');
+
+    // Generate plan with default obstacle
+    const pDefault = useAppStore.getState().generatePickPlacePath()!;
+    expect(pDefault.valid).toBe(true);
+    expect(pDefault.obstacleActive).toBe(true);
+    expect(pDefault.minObstacleClearanceM).not.toBeNull();
+    expect(pDefault.minObstacleClearanceM!).toBeGreaterThanOrEqual(-0.001);
+
+    // Disabling obstacle clears obstacle gizmo and auto-regenerates with obstacleActive = false
+    useAppStore.getState().setPickPlaceGizmoTarget('obstacle_scale');
+    useAppStore.getState().setPickPlaceObstacle({ enabled: false });
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('none');
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+    expect(useAppStore.getState().pickPlacePlan?.obstacleActive).toBe(false);
+
+    // Re-enabling via reset restores default obstacle and auto-regenerates
+    useAppStore.getState().resetPickPlaceObstacle();
+    expect(useAppStore.getState().pickPlaceObstacle.enabled).toBe(true);
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+    expect(useAppStore.getState().pickPlacePlan?.obstacleActive).toBe(true);
+
+    // Link safety cylinders toggle works
+    expect(useAppStore.getState().showLinkCylinders).toBe(true);
+    useAppStore.getState().toggleShowLinkCylinders();
+    expect(useAppStore.getState().showLinkCylinders).toBe(false);
+    useAppStore.getState().toggleShowLinkCylinders();
+    expect(useAppStore.getState().showLinkCylinders).toBe(true);
+  });
+
+  it('dynamically replans mid-playback when an obstacle moves into the active path', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    // Start with obstacle far away so the initial path is unobstructed
+    useAppStore.getState().setPickPlaceObstacle({
+      enabled: true,
+      centerWorld: [0.45, 0.35, 0.15],
+      sizeM: [0.06, 0.06, 0.06],
+      safetyRadiusM: 0.02,
+      linkCylinderRadiusM: 0.02,
+    });
+    const clearPlan = useAppStore.getState().generatePickPlacePath()!;
+    expect(clearPlan.valid).toBe(true);
+    expect(clearPlan.obstacleDetourStrategy).toBe('clear');
+
+    // Start playing and advance into the path (past start)
+    useAppStore.getState().playPickPlacePath();
+    for (let i = 0; i < 6; i++) useAppStore.getState().stepPickPlacePlayback(0.05);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(true);
+
+    // Move obstacle right into the active Pick -> Place lane mid-playback!
+    useAppStore.getState().setPickPlaceObstacle({
+      centerWorld: [0.01, -0.18, 0.11],
+      sizeM: [0.07, 0.07, 0.07],
+      safetyRadiusM: 0.03,
+      linkCylinderRadiusM: 0.022,
+    });
+    const after = useAppStore.getState();
+    expect(after.pickPlacePlaying).toBe(true);
+    expect(after.pickPlacePlan?.valid).toBe(true);
+    expect(after.pickPlacePlan?.obstacleDetourStrategy).not.toBe('clear');
+    expect(after.pickPlacePlan?.minObstacleClearanceM).toBeGreaterThanOrEqual(-0.002);
+  });
+
+  it('routes discrete IK moves smoothly around an obstacle using full link cylinders', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setIkEnabled(true);
+
+    // Move arm to Pick position first (safe back posture)
+    const r1 = useAppStore.getState().solveIkToTarget([0.2, -0.18, 0.08], { animate: false });
+    expect(r1?.status).toBe('reached');
+
+    // Command Place position straight across the default obstacle cube!
+    const r2 = useAppStore.getState().solveIkToTarget([-0.18, -0.18, 0.08], {
+      animate: true,
+      isLiveDrag: false,
+    });
+    expect(r2?.blocked).toBe(false);
+    expect(r2?.status).toBe('reached');
+    expect(useAppStore.getState().ikTrajectory).not.toBeNull();
+  });
+
+  it('supports multi-cube obstacle CRUD, presets, shared link cylinder radius, and reactive replanning', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    expect(useAppStore.getState().pickPlaceObstacles).toHaveLength(1);
+    const firstId = useAppStore.getState().pickPlaceObstacles[0].id;
+    expect(useAppStore.getState().selectedObstacleId).toBe(firstId);
+
+    // Add a second cube
+    const c2 = useAppStore.getState().addObstacleCube();
+    expect(useAppStore.getState().pickPlaceObstacles).toHaveLength(2);
+    expect(useAppStore.getState().selectedObstacleId).toBe(c2.id);
+
+    // Update second cube & select first
+    useAppStore.getState().updateObstacleCube(c2.id, { safetyRadiusM: 0.03 });
+    expect(
+      useAppStore.getState().pickPlaceObstacles.find((o) => o.id === c2.id)?.safetyRadiusM,
+    ).toBe(0.03);
+    useAppStore.getState().selectObstacle(firstId);
+    expect(useAppStore.getState().selectedObstacleId).toBe(firstId);
+    expect(useAppStore.getState().pickPlaceObstacle.id).toBe(firstId);
+
+    // Shared link cylinder radius applies to all cubes
+    useAppStore.getState().setLinkCylinderRadiusM(0.025);
+    expect(useAppStore.getState().linkCylinderRadiusM).toBe(0.025);
+    for (const o of useAppStore.getState().pickPlaceObstacles) {
+      expect(o.linkCylinderRadiusM).toBe(0.025);
+    }
+
+    // Generate Slalom preset and plan
+    useAppStore.getState().generateObstaclePreset('slalom');
+    expect(useAppStore.getState().pickPlaceObstacles).toHaveLength(2);
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+    expect(useAppStore.getState().pickPlacePlan?.obstacleActive).toBe(true);
+
+    // Move cube into path while playing -> reactive replanning across ALL enabled cubes
+    useAppStore.getState().playPickPlacePath();
+    useAppStore.getState().stepPickPlacePlayback(0.1);
+    const activeId = useAppStore.getState().pickPlaceObstacles[0].id;
+    useAppStore.getState().updateObstacleCube(activeId, {
+      centerWorld: [0.0, -0.18, 0.11],
+      sizeM: [0.06, 0.06, 0.07],
+    });
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+
+    // Remove single cube
+    useAppStore.getState().removeObstacleCube(activeId);
+    expect(useAppStore.getState().pickPlaceObstacles).toHaveLength(1);
+
+    // Clear all cubes
+    useAppStore.getState().clearAllObstacles();
+    expect(useAppStore.getState().pickPlaceObstacles).toHaveLength(0);
+    expect(useAppStore.getState().selectedObstacleId).toBeNull();
+    expect(useAppStore.getState().pickPlacePlan?.obstacleActive).toBe(false);
+
+    // Reset restores default single cube
+    useAppStore.getState().resetPickPlaceObstacle();
+    expect(useAppStore.getState().pickPlaceObstacles).toHaveLength(1);
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+    expect(useAppStore.getState().pickPlacePlan?.obstacleActive).toBe(true);
+  });
+
+  it('rejects out-of-range Pick/Place points, clamps gizmo drags, and stops FK/sim/preview at the solid floor', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    expect(useAppStore.getState().floorSurfaceZM).toBeCloseTo(-0.01, 5);
+    const origPick = [...useAppStore.getState().pickPointWorld];
+
+    // Numeric rejection outside outer 3D sphere
+    const rejFar = useAppStore.getState().setPickPointWorld([0.6, 0.0, 0.15]);
+    expect(rejFar.accepted).toBe(false);
+    expect(useAppStore.getState().pickPointWorld).toEqual(origPick);
+    expect(useAppStore.getState().pickPlaceSafeZoneWarning).toMatch(/rejected/i);
+
+    // Numeric rejection below solid floor
+    const rejLow = useAppStore.getState().setPlacePointWorld([-0.18, -0.18, 0.01]);
+    expect(rejLow.accepted).toBe(false);
+    expect(useAppStore.getState().pickPlaceSafeZoneWarning).toMatch(/solid surface/i);
+
+    // Clamped drag snaps onto nearest safe 3D sphere point
+    const clampedDrag = useAppStore.getState().setPickPointWorld([0.6, -0.18, -0.02], {
+      clampToSafe: true,
+    });
+    expect(clampedDrag.accepted).toBe(true);
+    expect(clampedDrag.point[2]).toBeGreaterThanOrEqual(0.03 - 1e-4);
+    expect(useAppStore.getState().pickPlaceSafeZoneWarning).toMatch(/constrained/i);
+
+    // Restore valid Pick point clears warning
+    const okPick = useAppStore.getState().setPickPointWorld([0.2, -0.18, 0.08]);
+    expect(okPick.accepted).toBe(true);
+    expect(useAppStore.getState().pickPlaceSafeZoneWarning).toBeNull();
+
+    // FK manual angle stops cleanly at solid floor surface
+    useAppStore.getState().setJointOutputAngleRad('J2', (95 * Math.PI) / 180);
+    expect(useAppStore.getState().jointWarnings.J2).toMatch(/flat solid surface/i);
+    const sAfterFk = useAppStore.getState();
+    const fkAfter = computeForwardKinematics(
+      sAfterFk.components,
+      sAfterFk.joints,
+      sAfterFk.transmissions,
+    );
+    const tcpAfter = computeEndEffectorWorldPose(
+      sAfterFk.components,
+      fkAfter.effectiveLocalTransforms,
+      sAfterFk.ikEndEffector,
+    )!.position;
+    expect(tcpAfter[2]).toBeGreaterThanOrEqual(0.029);
+
+    // Motor simulation stops cleanly at the solid floor surface
+    useAppStore.getState().homeAllJoints();
+    useAppStore.getState().setJointMotorVelocityRad('J2', (120 * 2 * Math.PI) / 60);
+    useAppStore.getState().setJointRunning('J2', true);
+    for (let i = 0; i < 120 && useAppStore.getState().runningJoints.J2; i++) {
+      useAppStore.getState().stepSimulation(0.05);
+    }
+    expect(useAppStore.getState().runningJoints.J2).toBe(false);
+    expect(useAppStore.getState().jointWarnings.J2).toMatch(/flat solid surface/i);
+
+    // Limit preview clamps above solid floor without mutating real joints
+    useAppStore.getState().homeAllJoints();
+    const realJ2 = useAppStore.getState().joints.J2.motorAngleRad;
+    useAppStore.getState().setPickPlaceLimitPreview({
+      jointId: 'J2',
+      bound: 'max',
+      angleDeg: 110,
+    });
+    expect(useAppStore.getState().pickPlaceLimitPreview!.angleDeg).toBeLessThan(95);
+    expect(useAppStore.getState().joints.J2.motorAngleRad).toBe(realJ2);
+  });
 });

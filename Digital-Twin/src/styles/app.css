@@ -320,7 +320,9 @@ select:focus-visible {
 .panel {
   display: flex;
   flex-direction: column;
+  min-width: 0;
   min-height: 0;
+  overflow: hidden;
   flex-shrink: 0;
   background: var(--bg-panel);
 }
@@ -1258,7 +1260,138 @@ select:focus-visible {
 .motion-panel:has(.pp-grid) {
   height: auto;
   min-height: 176px;
-  max-height: min(440px, 54vh);
+  max-height: min(460px, 56vh);
+}
+
+.motion-panel.motion-panel-resized,
+.motion-panel.motion-panel-resized:has(.ik-grid),
+.motion-panel.motion-panel-resized:has(.pp-grid) {
+  min-height: 0;
+  max-height: none;
+}
+
+/* ------------------------------------------------------------------ */
+/* Panel Resize Handles                                                */
+/* ------------------------------------------------------------------ */
+.resize-handle {
+  position: relative;
+  flex-shrink: 0;
+  z-index: 15;
+  background: transparent;
+  touch-action: none;
+  user-select: none;
+}
+
+.resize-handle::after,
+.resize-handle::before {
+  content: '';
+  position: absolute;
+  pointer-events: none;
+  transition: background-color 120ms ease, opacity 120ms ease;
+}
+
+.resize-handle-vertical {
+  width: 6px;
+  cursor: col-resize;
+}
+
+.resize-handle-left-panel {
+  margin-left: -1px;
+  margin-right: -5px;
+}
+
+.resize-handle-right-panel {
+  margin-left: -5px;
+  margin-right: -1px;
+}
+
+.resize-handle-vertical::after {
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: transparent;
+}
+
+.resize-handle-left-panel::after {
+  left: 0;
+}
+
+.resize-handle-right-panel::after {
+  right: 0;
+}
+
+.resize-handle-vertical::before {
+  top: 50%;
+  transform: translateY(-50%);
+  width: 2px;
+  height: 28px;
+  border-radius: 2px;
+  background: #3a404c;
+  opacity: 0.75;
+}
+
+.resize-handle-left-panel::before {
+  left: 1px;
+}
+
+.resize-handle-right-panel::before {
+  right: 1px;
+}
+
+.resize-handle-horizontal {
+  height: 6px;
+  width: 100%;
+  cursor: row-resize;
+  margin-top: -5px;
+  margin-bottom: -1px;
+}
+
+.resize-handle-horizontal::after {
+  left: 0;
+  right: 0;
+  bottom: 0;
+  height: 2px;
+  background: transparent;
+}
+
+.resize-handle-horizontal::before {
+  left: 50%;
+  bottom: 1px;
+  transform: translateX(-50%);
+  width: 28px;
+  height: 2px;
+  border-radius: 2px;
+  background: #3a404c;
+  opacity: 0.75;
+}
+
+.resize-handle:hover::after,
+.resize-handle:focus-visible::after,
+.resize-handle.is-dragging::after {
+  background: var(--accent);
+}
+
+.resize-handle:hover::before,
+.resize-handle:focus-visible::before,
+.resize-handle.is-dragging::before {
+  background: var(--accent);
+  opacity: 1;
+}
+
+.resize-handle:focus-visible {
+  outline: none;
+}
+
+body.is-resizing-col,
+body.is-resizing-col * {
+  cursor: col-resize !important;
+  user-select: none !important;
+}
+
+body.is-resizing-row,
+body.is-resizing-row * {
+  cursor: row-resize !important;
+  user-select: none !important;
 }
 
 .motion-header {
@@ -2594,6 +2727,119 @@ select:focus-visible {
   gap: 6px;
 }
 
+.pp-obstacle-card {
+  grid-column: 1 / -1;
+  gap: 6px;
+}
+
+.pp-obstacle-card.pp-obstacle-disabled {
+  opacity: 0.72;
+}
+
+.pp-dot-obstacle {
+  background: #ef4444;
+}
+
+.pp-obstacle-badge {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+  padding: 1px 6px;
+  border-radius: 3px;
+  border: 1px solid var(--border);
+  background: var(--bg-app);
+  color: var(--text-secondary);
+  white-space: nowrap;
+}
+
+.pp-obstacle-badge.pp-obs-accent {
+  border-color: var(--accent-border);
+  background: var(--accent-soft);
+  color: var(--accent-text);
+}
+
+.pp-obstacle-badge.pp-obs-ok {
+  border-color: var(--ok-border);
+  background: var(--ok-bg);
+  color: var(--ok-text);
+}
+
+.pp-obstacle-badge.pp-obs-err {
+  border-color: var(--err-border);
+  background: var(--err-bg);
+  color: var(--err-text);
+}
+
+.pp-obstacle-grid {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 8px;
+}
+
+.pp-obstacle-field {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  min-width: 0;
+}
+
+.pp-obstacle-radius-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pp-obs-head {
+  flex-wrap: wrap;
+  row-gap: 4px;
+}
+
+.pp-obs-actions {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 4px;
+}
+
+.pp-obs-chips-bar {
+  padding-top: 4px;
+  padding-bottom: 4px;
+  border-top: 1px solid var(--border-subtle);
+  border-bottom: 1px solid var(--border-subtle);
+}
+
+.pp-obs-chip {
+  gap: 4px;
+  padding: 0 3px 0 5px;
+}
+
+.pp-obs-chip.pp-obs-chip-off {
+  opacity: 0.55;
+}
+
+.pp-obs-chip-check {
+  margin: 0;
+  accent-color: var(--accent);
+  cursor: pointer;
+}
+
+.pp-obs-empty-state {
+  grid-column: 1 / 3;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 8px 10px;
+  border: 1px dashed var(--border-strong);
+  border-radius: 3px;
+  background: var(--bg-app);
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.pp-obs-empty-state strong {
+  color: var(--text-secondary);
+  font-weight: 600;
+}
+
 .pp-limits-head-right {
   display: inline-flex;
   align-items: center;
@@ -2868,6 +3114,68 @@ select:focus-visible {
   color: var(--text-secondary);
 }
 
+/* Mathematical 3D safe workspace range readout (Pick & Place) */
+.pp-safe-range-box {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 5px 7px;
+  background: var(--bg-app);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  font-family: var(--font-mono);
+  font-variant-numeric: tabular-nums;
+}
+
+.pp-safe-range-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pp-safe-range-val {
+  font-size: 10.5px;
+  font-weight: 600;
+  color: var(--text-primary);
+}
+
+.pp-safe-range-sub {
+  font-size: 9.5px;
+  color: var(--text-muted);
+}
+
+.pp-point-radius {
+  font-family: var(--font-mono);
+  font-size: 9.5px;
+  font-variant-numeric: tabular-nums;
+  color: var(--text-muted);
+  margin-left: 4px;
+}
+
+.pp-safe-warn-row {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.pp-safe-warn-close {
+  flex-shrink: 0;
+  appearance: none;
+  background: transparent;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 1px;
+  display: inline-flex;
+  align-items: center;
+  opacity: 0.8;
+}
+.pp-safe-warn-close:hover {
+  opacity: 1;
+}
+
 /* ------------------------------------------------------------------ */
 /* Responsive polish (<= 1180px hides less-critical meta text)         */
 /* ------------------------------------------------------------------ */
@@ -2889,5 +3197,8 @@ select:focus-visible {
   }
   .pp-limits-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+  .pp-obstacle-grid {
+    grid-template-columns: 1fr;
   }
 }

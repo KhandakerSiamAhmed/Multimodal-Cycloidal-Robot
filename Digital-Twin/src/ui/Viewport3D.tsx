@@ -12,6 +12,10 @@ import {
   JOINT_ORDER,
 } from '../core/kinematics/KinematicsEngine';
 import { applyJointAngleLimitPreview } from '../core/trajectory/PickPlacePlanner';
+import {
+  assessArmClearanceAgainstObstaclesFromFk,
+  extractArmCylinders,
+} from '../core/trajectory/ObstacleAvoidance';
 import { registerSceneManager } from '../scene/sceneBridge';
 import { SceneManager } from '../scene/SceneManager';
 import { useAppStore } from '../state/useAppStore';
@@ -55,6 +59,11 @@ export function Viewport3D() {
   const pickPlacePlaying = useAppStore((s) => s.pickPlacePlaying);
   const pickPlaceTimeSec = useAppStore((s) => s.pickPlaceTimeSec);
   const pickPlaceLimitPreview = useAppStore((s) => s.pickPlaceLimitPreview);
+  const pickPlaceObstacles = useAppStore((s) => s.pickPlaceObstacles);
+  const selectedObstacleId = useAppStore((s) => s.selectedObstacleId);
+  const linkCylinderRadiusM = useAppStore((s) => s.linkCylinderRadiusM);
+  const showLinkCylinders = useAppStore((s) => s.showLinkCylinders);
+  const floorSurfaceZM = useAppStore((s) => s.floorSurfaceZM);
   const cadStatus = useAppStore((s) => s.cadStatus);
   const cadError = useAppStore((s) => s.cadError);
   const activeAssetUrl = useAppStore((s) => s.activeAssetUrl);
@@ -121,25 +130,72 @@ export function Viewport3D() {
       },
     });
     manager.setPickPlaceCallbacks({
-      onPickDrag: (worldPos) => {
-        useAppStore.getState().setPickPointWorld(worldPos);
+      clampPoint: (kind, worldPos) => {
+        const s = useAppStore.getState();
+        const res =
+          kind === 'pick'
+            ? s.setPickPointWorld(worldPos, { clampToSafe: true })
+            : s.setPlacePointWorld(worldPos, { clampToSafe: true });
+        return res.point;
+      },
+      onPickDrag: () => {
+        // Point already clamped and stored by clampPoint
       },
       onPickCommit: (worldPos) => {
         const s = useAppStore.getState();
-        s.setPickPointWorld(worldPos);
+        s.setPickPointWorld(worldPos, { clampToSafe: true });
         if (s.motionTab === 'path') {
           s.generatePickPlacePath();
         }
       },
-      onPlaceDrag: (worldPos) => {
-        useAppStore.getState().setPlacePointWorld(worldPos);
+      onPlaceDrag: () => {
+        // Point already clamped and stored by clampPoint
       },
       onPlaceCommit: (worldPos) => {
         const s = useAppStore.getState();
-        s.setPlacePointWorld(worldPos);
+        s.setPlacePointWorld(worldPos, { clampToSafe: true });
         if (s.motionTab === 'path') {
           s.generatePickPlacePath();
         }
+      },
+    });
+
+    let obstacleDragTimer: number | null = null;
+    const clearObstacleDragTimer = () => {
+      if (obstacleDragTimer !== null) {
+        window.clearTimeout(obstacleDragTimer);
+        obstacleDragTimer = null;
+      }
+    };
+    manager.setObstacleCallbacks({
+      onObstacleSelect: (id) => {
+        useAppStore.getState().selectObstacle(id);
+      },
+      onObstacleDrag: (id, patch) => {
+        const s = useAppStore.getState();
+        if (s.pickPlacePlaying) {
+          if (obstacleDragTimer === null) {
+            s.updateObstacleCube(id, patch, { regenerate: true });
+            obstacleDragTimer = window.setTimeout(() => {
+              obstacleDragTimer = null;
+            }, 120);
+          }
+          return;
+        }
+        s.updateObstacleCube(id, patch, { regenerate: false });
+        if (s.motionTab === 'path' && s.pickPlacePlan !== null && obstacleDragTimer === null) {
+          obstacleDragTimer = window.setTimeout(() => {
+            obstacleDragTimer = null;
+            const latest = useAppStore.getState();
+            if (latest.motionTab === 'path' && latest.pickPlacePlan !== null) {
+              latest.generatePickPlacePath();
+            }
+          }, 100);
+        }
+      },
+      onObstacleCommit: (id, patch) => {
+        clearObstacleDragTimer();
+        useAppStore.getState().updateObstacleCube(id, patch, { regenerate: true });
       },
     });
 
@@ -149,6 +205,7 @@ export function Viewport3D() {
     manager.setAxesVisible(current.showAxes);
 
     return () => {
+      clearObstacleDragTimer();
       registerSceneManager(null);
       manager.dispose();
       managerRef.current = null;
@@ -283,6 +340,10 @@ export function Viewport3D() {
         loop: latest.pickPlaceLoop,
         profileType: latest.pickPlaceProfileType,
         motorMaxRpmLimits: latest.motorMaxRpmLimits,
+        obstacle: latest.pickPlaceObstacle,
+        obstacles: latest.pickPlaceObstacles,
+        selectedObstacleId: latest.selectedObstacleId,
+        linkCylinderRadiusM: latest.linkCylinderRadiusM,
       });
     };
 
@@ -302,7 +363,11 @@ export function Viewport3D() {
         state.pickPlaceReturnToApproach !== prev.pickPlaceReturnToApproach ||
         state.pickPlaceLoop !== prev.pickPlaceLoop ||
         state.pickPlaceProfileType !== prev.pickPlaceProfileType ||
-        state.motorMaxRpmLimits !== prev.motorMaxRpmLimits;
+        state.motorMaxRpmLimits !== prev.motorMaxRpmLimits ||
+        state.pickPlaceObstacle !== prev.pickPlaceObstacle ||
+        state.pickPlaceObstacles !== prev.pickPlaceObstacles ||
+        state.selectedObstacleId !== prev.selectedObstacleId ||
+        state.linkCylinderRadiusM !== prev.linkCylinderRadiusM;
       if (!configChanged && !sessionChanged) {
         return;
       }
@@ -339,6 +404,10 @@ export function Viewport3D() {
   useEffect(() => {
     managerRef.current?.setAxesVisible(showAxes);
   }, [showAxes]);
+
+  useEffect(() => {
+    managerRef.current?.setFloorSurfaceZ(floorSurfaceZM);
+  }, [floorSurfaceZM]);
 
   useEffect(() => {
     if (!viewRequest) return;
@@ -465,6 +534,50 @@ export function Viewport3D() {
   ]);
 
   useEffect(() => {
+    if (cadStatus !== 'loaded') return;
+    const anyEnabled = pickPlaceObstacles.some((o) => o.enabled);
+    const obsVisible =
+      (motionTab === 'path' || motionTab === 'ik' || pickPlacePlaying) && anyEnabled;
+    managerRef.current?.setObstacleVisuals({
+      visible: obsVisible,
+      obstacles: pickPlaceObstacles,
+      selectedObstacleId,
+      gizmoTarget: pickPlaceGizmoTarget,
+      blocked: Boolean(pickPlacePlan?.blocked),
+    });
+    if (obsVisible && showLinkCylinders && ikEndEffector) {
+      const { cylinders } = extractArmCylinders(components, fk, ikEndEffector, linkCylinderRadiusM);
+      const clr = assessArmClearanceAgainstObstaclesFromFk(
+        components,
+        fk,
+        ikEndEffector,
+        pickPlaceObstacles,
+        linkCylinderRadiusM,
+      );
+      const statusMap = new Map(clr.linkClearances.map((lc) => [lc.part, lc.clear]));
+      managerRef.current?.setLinkCylinderVisuals(
+        cylinders.map((c) => ({ ...c, clear: statusMap.get(c.part) ?? true })),
+        true,
+      );
+    } else {
+      managerRef.current?.setLinkCylinderVisuals([], false);
+    }
+  }, [
+    cadStatus,
+    motionTab,
+    pickPlacePlaying,
+    pickPlaceObstacles,
+    selectedObstacleId,
+    linkCylinderRadiusM,
+    showLinkCylinders,
+    pickPlaceGizmoTarget,
+    pickPlacePlan,
+    components,
+    fk,
+    ikEndEffector,
+  ]);
+
+  useEffect(() => {
     managerRef.current?.setSelected(selectedComponentId);
     if (ikEnabled || pickPlaceGizmoTarget !== 'none') return;
     const comp = selectedComponentId ? components[selectedComponentId] : undefined;
@@ -486,19 +599,23 @@ export function Viewport3D() {
 
   const modeCue = pickPlaceLimitPreview
     ? `Preview · ${pickPlaceLimitPreview.jointId} ${pickPlaceLimitPreview.bound === 'min' ? 'Min' : 'Max'} ${Math.round(pickPlaceLimitPreview.angleDeg)}°`
-    : pickPlaceGizmoTarget === 'tcp'
-      ? 'Move TCP (IK)'
-      : pickPlaceGizmoTarget === 'pick'
-        ? 'Pick Point'
-        : pickPlaceGizmoTarget === 'place'
-          ? 'Place Point'
-          : ikEnabled
-            ? 'IK Target'
-            : transformMode === 'translate'
-              ? `Move · ${transformSpace === 'world' ? 'World' : 'Local'}`
-              : transformMode === 'rotate'
-                ? `Rotate · ${transformSpace === 'world' ? 'World' : 'Local'}`
-                : null;
+    : pickPlaceGizmoTarget === 'obstacle_move'
+      ? 'Move Obstacle'
+      : pickPlaceGizmoTarget === 'obstacle_scale'
+        ? 'Scale Obstacle'
+        : pickPlaceGizmoTarget === 'tcp'
+          ? 'Move TCP (IK)'
+          : pickPlaceGizmoTarget === 'pick'
+            ? 'Pick Point'
+            : pickPlaceGizmoTarget === 'place'
+              ? 'Place Point'
+              : ikEnabled
+                ? 'IK Target'
+                : transformMode === 'translate'
+                  ? `Move · ${transformSpace === 'world' ? 'World' : 'Local'}`
+                  : transformMode === 'rotate'
+                    ? `Rotate · ${transformSpace === 'world' ? 'World' : 'Local'}`
+                    : null;
 
   return (
     <main className="viewport">
@@ -589,6 +706,8 @@ export function Viewport3D() {
         <span>Z-up</span>
         <span className="overlay-sep">·</span>
         <span>50 mm grid</span>
+        <span className="overlay-sep">·</span>
+        <span>Solid floor {Math.round(floorSurfaceZM * 1000)} mm</span>
         {modeCue && (
           <>
             <span className="overlay-sep">·</span>

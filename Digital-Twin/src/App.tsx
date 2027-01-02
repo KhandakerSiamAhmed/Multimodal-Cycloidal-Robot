@@ -1,10 +1,22 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { useAppStore } from './state/useAppStore';
 import { Toolbar } from './ui/Toolbar';
 import { AssemblyExplorer } from './ui/AssemblyExplorer';
 import { Viewport3D } from './ui/Viewport3D';
 import { PropertiesPanel } from './ui/PropertiesPanel';
 import { MotionPanel } from './ui/MotionPanel';
+import { ResizeHandle } from './ui/ResizeHandle';
+import {
+  clampExplorerWidth,
+  clampInspectorWidth,
+  clampMotionHeight,
+  clampPanelLayoutForViewport,
+  DEFAULT_EXPLORER_WIDTH,
+  DEFAULT_INSPECTOR_WIDTH,
+  loadPanelLayout,
+  savePanelLayout,
+  type PanelLayoutSizes,
+} from './ui/panelLayout';
 import { ConfigDialog } from './ui/ConfigDialog';
 import { JointEditorDialog } from './ui/JointEditorDialog';
 import { HardwarePanel } from './ui/HardwarePanel';
@@ -15,6 +27,44 @@ export function App() {
   const [explorerOpen, setExplorerOpen] = useState(true);
   const [inspectorOpen, setInspectorOpen] = useState(false);
   const [motionOpen, setMotionOpen] = useState(true);
+
+  const [panelLayout, setPanelLayout] = useState<PanelLayoutSizes>(() => loadPanelLayout());
+  const panelLayoutRef = useRef<PanelLayoutSizes>(panelLayout);
+  panelLayoutRef.current = panelLayout;
+
+  const [viewportSize, setViewportSize] = useState(() => ({
+    width: window.innerWidth,
+    height: window.innerHeight,
+  }));
+  const motionPanelRef = useRef<HTMLElement | null>(null);
+
+  const effectiveLayout = useMemo(
+    () =>
+      clampPanelLayoutForViewport(panelLayout, {
+        width: viewportSize.width,
+        height: viewportSize.height,
+        explorerOpen,
+        inspectorOpen,
+      }),
+    [panelLayout, viewportSize.width, viewportSize.height, explorerOpen, inspectorOpen],
+  );
+  const effectiveLayoutRef = useRef<PanelLayoutSizes>(effectiveLayout);
+  effectiveLayoutRef.current = effectiveLayout;
+
+  const commitPanelLayout = (updater: (prev: PanelLayoutSizes) => PanelLayoutSizes) => {
+    const next = updater(panelLayoutRef.current);
+    panelLayoutRef.current = next;
+    setPanelLayout(next);
+    savePanelLayout(next);
+  };
+
+  useEffect(() => {
+    const onResize = () => {
+      setViewportSize({ width: window.innerWidth, height: window.innerHeight });
+    };
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, []);
 
   const selectedComponentId = useAppStore((s) => s.selectedComponentId);
 
@@ -106,11 +156,154 @@ export function App() {
         onToggleMotion={() => setMotionOpen((v) => !v)}
       />
       <div className="workspace-row">
-        {explorerOpen && <AssemblyExplorer onClose={() => setExplorerOpen(false)} />}
+        {explorerOpen && (
+          <AssemblyExplorer
+            widthPx={effectiveLayout.explorerWidth}
+            onClose={() => setExplorerOpen(false)}
+          />
+        )}
+        {explorerOpen && (
+          <ResizeHandle
+            orientation="vertical"
+            edge="left-panel"
+            ariaLabel="Resize Assembly panel"
+            title="Drag to resize Assembly panel · Double-click to reset"
+            onDragStart={() => effectiveLayoutRef.current.explorerWidth}
+            onDragDelta={(startSize, deltaPx) => {
+              const nextWidth = clampExplorerWidth(
+                startSize + deltaPx,
+                window.innerWidth,
+                inspectorOpen,
+                effectiveLayoutRef.current.inspectorWidth,
+              );
+              setPanelLayout((prev) => {
+                if (prev.explorerWidth === nextWidth) return prev;
+                const next = { ...prev, explorerWidth: nextWidth };
+                panelLayoutRef.current = next;
+                return next;
+              });
+            }}
+            onDragEnd={() => savePanelLayout(panelLayoutRef.current)}
+            onReset={() =>
+              commitPanelLayout((prev) => ({
+                ...prev,
+                explorerWidth: DEFAULT_EXPLORER_WIDTH,
+              }))
+            }
+            onStep={(stepPx) =>
+              commitPanelLayout((prev) => ({
+                ...prev,
+                explorerWidth: clampExplorerWidth(
+                  effectiveLayoutRef.current.explorerWidth + stepPx,
+                  window.innerWidth,
+                  inspectorOpen,
+                  effectiveLayoutRef.current.inspectorWidth,
+                ),
+              }))
+            }
+          />
+        )}
         <Viewport3D />
-        {inspectorOpen && <PropertiesPanel onClose={() => setInspectorOpen(false)} />}
+        {inspectorOpen && (
+          <ResizeHandle
+            orientation="vertical"
+            edge="right-panel"
+            ariaLabel="Resize Inspector panel"
+            title="Drag to resize Inspector panel · Double-click to reset"
+            onDragStart={() => effectiveLayoutRef.current.inspectorWidth}
+            onDragDelta={(startSize, deltaPx) => {
+              const nextWidth = clampInspectorWidth(
+                startSize - deltaPx,
+                window.innerWidth,
+                explorerOpen,
+                effectiveLayoutRef.current.explorerWidth,
+              );
+              setPanelLayout((prev) => {
+                if (prev.inspectorWidth === nextWidth) return prev;
+                const next = { ...prev, inspectorWidth: nextWidth };
+                panelLayoutRef.current = next;
+                return next;
+              });
+            }}
+            onDragEnd={() => savePanelLayout(panelLayoutRef.current)}
+            onReset={() =>
+              commitPanelLayout((prev) => ({
+                ...prev,
+                inspectorWidth: DEFAULT_INSPECTOR_WIDTH,
+              }))
+            }
+            onStep={(stepPx) =>
+              commitPanelLayout((prev) => ({
+                ...prev,
+                inspectorWidth: clampInspectorWidth(
+                  effectiveLayoutRef.current.inspectorWidth - stepPx,
+                  window.innerWidth,
+                  explorerOpen,
+                  effectiveLayoutRef.current.explorerWidth,
+                ),
+              }))
+            }
+          />
+        )}
+        {inspectorOpen && (
+          <PropertiesPanel
+            widthPx={effectiveLayout.inspectorWidth}
+            onClose={() => setInspectorOpen(false)}
+          />
+        )}
       </div>
-      {motionOpen && <MotionPanel onClose={() => setMotionOpen(false)} />}
+      {motionOpen && (
+        <ResizeHandle
+          orientation="horizontal"
+          edge="bottom-panel"
+          ariaLabel="Resize Motion Control panel"
+          title="Drag to resize Motion Control panel · Double-click to reset"
+          onDragStart={() =>
+            motionPanelRef.current?.getBoundingClientRect().height ?? 176
+          }
+          onDragDelta={(startSize, deltaPx) => {
+            const nextHeight = clampMotionHeight(
+              startSize - deltaPx,
+              window.innerHeight,
+            );
+            setPanelLayout((prev) => {
+              if (prev.motionHeight === nextHeight) return prev;
+              const next = { ...prev, motionHeight: nextHeight };
+              panelLayoutRef.current = next;
+              return next;
+            });
+          }}
+          onDragEnd={() => savePanelLayout(panelLayoutRef.current)}
+          onReset={() =>
+            commitPanelLayout((prev) => ({
+              ...prev,
+              motionHeight: null,
+            }))
+          }
+          onStep={(stepPx) =>
+            commitPanelLayout((prev) => {
+              const currentHeight =
+                motionPanelRef.current?.getBoundingClientRect().height ??
+                effectiveLayoutRef.current.motionHeight ??
+                176;
+              return {
+                ...prev,
+                motionHeight: clampMotionHeight(
+                  currentHeight - stepPx,
+                  window.innerHeight,
+                ),
+              };
+            })
+          }
+        />
+      )}
+      {motionOpen && (
+        <MotionPanel
+          panelRef={motionPanelRef}
+          heightPx={effectiveLayout.motionHeight}
+          onClose={() => setMotionOpen(false)}
+        />
+      )}
       <ConfigDialog />
       <JointEditorDialog />
       <HardwarePanel />

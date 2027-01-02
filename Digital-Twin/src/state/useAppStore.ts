@@ -35,6 +35,14 @@ import {
 } from '../core/kinematics/InverseKinematicsSolver';
 import { planSmoothIkMotion } from '../core/kinematics/SingularityGuard';
 import {
+  clampJointMoveAboveFloor,
+  computeSafeWorkspaceSphere,
+  DEFAULT_FLOOR_SURFACE_Z_M,
+  evaluatePointInSafeWorkspace,
+  getFloorSurfaceZM,
+} from '../core/kinematics/SafeWorkspace';
+import {
+  areMotorWaypointsClearOfObstacle,
   createDefaultPathJointAngleLimits,
   createEmptyMotorRpm,
   createEmptyMotorRpmStats,
@@ -46,9 +54,11 @@ import {
   DEFAULT_PLACE_WORLD_M,
   doMotorAnglesMatch,
   evaluatePickPlacePlan,
+  isRemainingPlanClearOfObstacle,
   PATH_JOINT_ANGLE_SLIDER_MAX_DEG,
   PATH_JOINT_ANGLE_SLIDER_MIN_DEG,
   planPickAndPlace,
+  planSingleObstacleAwareMove,
 } from '../core/trajectory/PickPlacePlanner';
 import {
   computeEndEffectorWorldPose,
@@ -72,6 +82,17 @@ import type {
   HardwareMotorMode,
   HardwareTransport,
 } from '../hardware/HardwareInterface';
+import {
+  createDefaultObstacleItem,
+  createSmartObstacleCube,
+  DEFAULT_LINK_CYLINDER_RADIUS_M,
+  DEFAULT_OBSTACLE_CUBE,
+  extractArmCylinders,
+  generateObstaclePresetCubes,
+  MAX_LINK_CYLINDER_RADIUS_M,
+  MIN_LINK_CYLINDER_RADIUS_M,
+  sanitizeObstacleCube,
+} from '../core/trajectory/ObstacleAvoidance';
 import type {
   AppConfiguration,
   AssemblyRelationship,
@@ -95,6 +116,9 @@ import type {
   MotionPanelTab,
   MotionProfileType,
   MotorRpmStats,
+  ObstacleCubeConfig,
+  ObstacleCubeItem,
+  ObstacleGeneratorPreset,
   PathJointAngleLimit,
   PickPlaceGizmoTarget,
   PickPlacePlan,
@@ -188,6 +212,13 @@ export interface AppDataState {
   pickPlaceLimitPreview: JointAngleLimitPreview | null;
   pickPlaceAngleLimitSlots: JointAngleLimitSlot[];
   activeAngleLimitSlotId: string | null;
+  pickPlaceObstacle: ObstacleCubeConfig;
+  pickPlaceObstacles: ObstacleCubeItem[];
+  selectedObstacleId: string | null;
+  linkCylinderRadiusM: number;
+  showLinkCylinders: boolean;
+  floorSurfaceZM: number;
+  pickPlaceSafeZoneWarning: string | null;
   hardwarePanelOpen: boolean;
   hardwareState: HardwareConnectionState;
   hardwareTransport: HardwareTransport;
@@ -310,8 +341,15 @@ export interface AppStore extends AppDataState {
   clearIkWarning: () => void;
 
   // Pick & Place smooth path generation & playback
-  setPickPointWorld: (pos: Vec3) => void;
-  setPlacePointWorld: (pos: Vec3) => void;
+  setPickPointWorld: (
+    pos: Vec3,
+    options?: { clampToSafe?: boolean },
+  ) => { accepted: boolean; point: Vec3; warning: string | null };
+  setPlacePointWorld: (
+    pos: Vec3,
+    options?: { clampToSafe?: boolean },
+  ) => { accepted: boolean; point: Vec3; warning: string | null };
+  clearPickPlaceSafeZoneWarning: () => void;
   swapPickPlacePoints: () => void;
   setPickFromCurrentTcp: () => void;
   setPlaceFromCurrentTcp: () => void;
@@ -347,6 +385,23 @@ export interface AppStore extends AppDataState {
   loadAngleLimitSlot: (slotId: string) => void;
   renameAngleLimitSlot: (slotId: string, name: string) => void;
   deleteAngleLimitSlot: (slotId: string) => void;
+  setPickPlaceObstacle: (
+    patch: Partial<ObstacleCubeConfig>,
+    options?: { regenerate?: boolean },
+  ) => void;
+  resetPickPlaceObstacle: () => void;
+  selectObstacle: (id: string | null) => void;
+  addObstacleCube: (patch?: Partial<ObstacleCubeConfig>) => ObstacleCubeItem;
+  generateObstaclePreset: (preset: ObstacleGeneratorPreset) => void;
+  updateObstacleCube: (
+    id: string,
+    patch: Partial<ObstacleCubeConfig>,
+    options?: { regenerate?: boolean },
+  ) => void;
+  removeObstacleCube: (id: string) => void;
+  clearAllObstacles: () => void;
+  setLinkCylinderRadiusM: (radiusM: number, options?: { regenerate?: boolean }) => void;
+  toggleShowLinkCylinders: () => void;
 
   // ESP32-C6 live hardware telemetry & control
   setHardwarePanelOpen: (open: boolean) => void;
@@ -435,6 +490,42 @@ export function createInitialState(): AppDataState {
   };
 
   const savedPp = loadPickPlaceSession();
+  const initialLinkRadius =
+    savedPp?.linkCylinderRadiusM ??
+    savedPp?.obstacle?.linkCylinderRadiusM ??
+    DEFAULT_LINK_CYLINDER_RADIUS_M;
+  const initialObstacles: ObstacleCubeItem[] = savedPp?.obstacles
+    ? savedPp.obstacles.map((o) => ({
+        ...sanitizeObstacleCube({ ...o, linkCylinderRadiusM: initialLinkRadius }),
+        id: o.id,
+        name: o.name,
+      }))
+    : savedPp?.obstacle
+      ? [
+          {
+            ...sanitizeObstacleCube({
+              ...savedPp.obstacle,
+              linkCylinderRadiusM: initialLinkRadius,
+            }),
+            id: 'obs_1',
+            name: 'Cube 1',
+          },
+        ]
+      : [createDefaultObstacleItem(initialLinkRadius)];
+  const initialSelectedObstacleId =
+    savedPp?.selectedObstacleId &&
+    initialObstacles.some((o) => o.id === savedPp.selectedObstacleId)
+      ? savedPp.selectedObstacleId
+      : initialObstacles[0]?.id ?? null;
+  const initialSelectedObstacle: ObstacleCubeConfig =
+    initialObstacles.find((o) => o.id === initialSelectedObstacleId) ??
+    initialObstacles[0] ?? {
+      enabled: false,
+      centerWorld: [...DEFAULT_OBSTACLE_CUBE.centerWorld],
+      sizeM: [...DEFAULT_OBSTACLE_CUBE.sizeM],
+      safetyRadiusM: DEFAULT_OBSTACLE_CUBE.safetyRadiusM,
+      linkCylinderRadiusM: initialLinkRadius,
+    };
 
   return {
     cameraMode: 'perspective',
@@ -498,6 +589,13 @@ export function createInitialState(): AppDataState {
     pickPlaceLimitPreview: null,
     pickPlaceAngleLimitSlots: listAngleLimitSlotsLocal(),
     activeAngleLimitSlotId: null,
+    pickPlaceObstacle: initialSelectedObstacle,
+    pickPlaceObstacles: initialObstacles,
+    selectedObstacleId: initialSelectedObstacleId,
+    linkCylinderRadiusM: initialLinkRadius,
+    showLinkCylinders: true,
+    floorSurfaceZM: DEFAULT_FLOOR_SURFACE_Z_M,
+    pickPlaceSafeZoneWarning: null,
     hardwarePanelOpen: false,
     hardwareState: 'disconnected',
     hardwareTransport: 'serial',
@@ -520,6 +618,45 @@ export function createInitialState(): AppDataState {
 }
 
 let viewNonce = 0;
+let obstaclePresetSeed = 1;
+
+function syncObstaclesWithRadius(
+  obstacles: ObstacleCubeItem[],
+  linkCylinderRadiusM: number,
+): ObstacleCubeItem[] {
+  return obstacles.map((o) =>
+    o.linkCylinderRadiusM === linkCylinderRadiusM
+      ? o
+      : { ...o, linkCylinderRadiusM },
+  );
+}
+
+function getSyncedSelectedObstacle(
+  obstacles: ObstacleCubeItem[],
+  selectedId: string | null,
+  linkCylinderRadiusM: number,
+): { selectedId: string | null; selected: ObstacleCubeConfig } {
+  const found =
+    (selectedId ? obstacles.find((o) => o.id === selectedId) : undefined) ??
+    obstacles[0] ??
+    null;
+  if (!found) {
+    return {
+      selectedId: null,
+      selected: {
+        enabled: false,
+        centerWorld: [...DEFAULT_OBSTACLE_CUBE.centerWorld],
+        sizeM: [...DEFAULT_OBSTACLE_CUBE.sizeM],
+        safetyRadiusM: DEFAULT_OBSTACLE_CUBE.safetyRadiusM,
+        linkCylinderRadiusM,
+      },
+    };
+  }
+  return {
+    selectedId: found.id,
+    selected: { ...found, linkCylinderRadiusM },
+  };
+}
 
 function cloneTransform(t: LocalTransform): LocalTransform {
   return {
@@ -650,6 +787,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ikLastBranchKey: null,
       j4OrientationLockEnabled: false,
       ikPitchMode: 'auto',
+      floorSurfaceZM: getFloorSurfaceZM(manifest),
+      pickPlaceSafeZoneWarning: null,
       isDirty: false,
     }),
   setCadError: (cadError) => set({ cadStatus: 'error', cadError }),
@@ -1078,10 +1217,28 @@ export const useAppStore = create<AppStore>((set, get) => ({
         s.j4OrientationLockEnabled,
         s.j4LockedAngleDeg,
       );
+      const eeFloor =
+        s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+          ? s.ikEndEffector
+          : getDefaultEndEffector(s.components, locked.joints, s.transmissions);
+      const floorRes = clampJointMoveAboveFloor({
+        placements: s.components,
+        prevJoints: s.joints,
+        candidateJoints: locked.joints,
+        transmissions: s.transmissions,
+        endEffector: eeFloor,
+        floorSurfaceZM: s.floorSurfaceZM,
+        linkRadiusM: s.linkCylinderRadiusM,
+        j4LockEnabled: s.j4OrientationLockEnabled,
+        j4LockedAngleDeg: s.j4LockedAngleDeg,
+      });
+      const finalWarnings = floorRes.clamped
+        ? { ...locked.warnings, [id]: floorRes.warning }
+        : locked.warnings;
       return {
-        joints: locked.joints,
-        jointWarnings: locked.warnings,
-        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        joints: floorRes.joints,
+        jointWarnings: finalWarnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, floorRes.joints, s.transmissions),
         ikLastResult: null,
         ikTrajectory: null,
         pickPlacePlaying: false,
@@ -1127,10 +1284,28 @@ export const useAppStore = create<AppStore>((set, get) => ({
         s.j4OrientationLockEnabled,
         s.j4LockedAngleDeg,
       );
+      const eeFloor =
+        s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+          ? s.ikEndEffector
+          : getDefaultEndEffector(s.components, locked.joints, s.transmissions);
+      const floorRes = clampJointMoveAboveFloor({
+        placements: s.components,
+        prevJoints: s.joints,
+        candidateJoints: locked.joints,
+        transmissions: s.transmissions,
+        endEffector: eeFloor,
+        floorSurfaceZM: s.floorSurfaceZM,
+        linkRadiusM: s.linkCylinderRadiusM,
+        j4LockEnabled: s.j4OrientationLockEnabled,
+        j4LockedAngleDeg: s.j4LockedAngleDeg,
+      });
+      const finalWarnings = floorRes.clamped
+        ? { ...locked.warnings, [id]: floorRes.warning }
+        : locked.warnings;
       return {
-        joints: locked.joints,
-        jointWarnings: locked.warnings,
-        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        joints: floorRes.joints,
+        jointWarnings: finalWarnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, floorRes.joints, s.transmissions),
         ikLastResult: null,
         ikTrajectory: null,
         pickPlacePlaying: false,
@@ -1263,11 +1438,37 @@ export const useAppStore = create<AppStore>((set, get) => ({
         s.j4OrientationLockEnabled,
         s.j4LockedAngleDeg,
       );
+      const eeFloor =
+        s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+          ? s.ikEndEffector
+          : getDefaultEndEffector(s.components, locked.joints, s.transmissions);
+      const floorRes = clampJointMoveAboveFloor({
+        placements: s.components,
+        prevJoints: s.joints,
+        candidateJoints: locked.joints,
+        transmissions: s.transmissions,
+        endEffector: eeFloor,
+        floorSurfaceZM: s.floorSurfaceZM,
+        linkRadiusM: s.linkCylinderRadiusM,
+        j4LockEnabled: s.j4OrientationLockEnabled,
+        j4LockedAngleDeg: s.j4LockedAngleDeg,
+      });
+      let finalWarnings = locked.warnings;
+      if (floorRes.clamped) {
+        finalWarnings = { ...locked.warnings };
+        for (const jid of JOINT_ORDER) {
+          if (s.runningJoints[jid]) {
+            nextRunning[jid] = false;
+            nextRpm[jid] = 0;
+            finalWarnings[jid] = floorRes.warning;
+          }
+        }
+      }
       return {
-        joints: locked.joints,
+        joints: floorRes.joints,
         runningJoints: nextRunning,
-        jointWarnings: locked.warnings,
-        ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
+        jointWarnings: finalWarnings,
+        ikTargetWorld: syncIkTargetToTcp(s, s.components, floorRes.joints, s.transmissions),
         ikLastResult: null,
         pickPlaceDirty: true,
         pickPlaceTimeSec: 0,
@@ -1312,7 +1513,42 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return;
     }
     const nextTarget = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
-    set({ ikEndEffector: ee, ikTargetWorld: nextTarget });
+    const patch: Partial<AppDataState> = { ikEndEffector: ee, ikTargetWorld: nextTarget };
+
+    // Clamp legacy saved Pick/Place points into the mathematical 3D safe workspace sphere
+    const safeSphere = computeSafeWorkspaceSphere({
+      placements: s.components,
+      joints: s.joints,
+      transmissions: s.transmissions,
+      endEffector: ee,
+      floorSurfaceZM: s.floorSurfaceZM,
+      linkRadiusM: s.linkCylinderRadiusM,
+    });
+    if (safeSphere) {
+      const kinParams = {
+        placements: s.components,
+        joints: s.joints,
+        transmissions: s.transmissions,
+        endEffector: ee,
+        pitchMode: s.j4OrientationLockEnabled ? ('fixed' as const) : s.ikPitchMode,
+        targetPitchRad: ((s.j4OrientationLockEnabled ? s.j4LockedAngleDeg : s.ikTargetPitchDeg) * Math.PI) / 180,
+        enforceSafePosture: s.safePostureEnabled,
+        j4LockEnabled: s.j4OrientationLockEnabled,
+        j4LockedAngleDeg: s.j4LockedAngleDeg,
+        linkRadiusM: s.linkCylinderRadiusM,
+      };
+      const pickEval = evaluatePointInSafeWorkspace(s.pickPointWorld, safeSphere, kinParams);
+      if (!pickEval.safe) {
+        patch.pickPointWorld = pickEval.nearestSafePoint;
+        patch.pickPlaceDirty = true;
+      }
+      const placeEval = evaluatePointInSafeWorkspace(s.placePointWorld, safeSphere, kinParams);
+      if (!placeEval.safe) {
+        patch.placePointWorld = placeEval.nearestSafePoint;
+        patch.pickPlaceDirty = true;
+      }
+    }
+    set(patch);
   },
 
   setIkEnabled: (enabled) => {
@@ -1550,6 +1786,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
       j4LockEnabled: s.j4OrientationLockEnabled,
       j4LockedAngleDeg: s.j4LockedAngleDeg,
       enforceSafePosture: s.safePostureEnabled,
+      floorSurfaceZM: s.floorSurfaceZM,
+      linkRadiusM: s.linkCylinderRadiusM,
     });
 
     if (plan.blocked) {
@@ -1582,42 +1820,138 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
     }
 
+    let effectiveWaypoints = plan.motorWaypoints;
+    let effectiveFinalMotors = plan.finalMotorAnglesRad;
+    let effectiveBranchKey = plan.chosenBranchKey ?? s.ikLastBranchKey;
+    let effectiveResult = plan.result;
+
+    // Obstacle-aware IK routing using full-arm safety cylinders across all enabled obstacles
+    const activeObsList = syncObstaclesWithRadius(s.pickPlaceObstacles, s.linkCylinderRadiusM).filter(
+      (o) => o.enabled,
+    );
+    if (activeObsList.length > 0 && effectiveWaypoints.length > 0) {
+      const clrCheck = areMotorWaypointsClearOfObstacle({
+        placements: s.components,
+        joints: s.joints,
+        transmissions: s.transmissions,
+        endEffector: ee,
+        activeJointIds: plan.result.activeJointIds,
+        startMotors,
+        motorWaypoints: effectiveWaypoints,
+        obstacles: activeObsList,
+      });
+      if (!clrCheck.clear) {
+        if (isLiveDrag) {
+          const warn = `Held position — arm safety cylinder (${clrCheck.worstPart}) enters ${clrCheck.worstObstacleName ?? 'obstacle'} safety zone (${(clrCheck.minClearanceM * 1000).toFixed(1)} mm).`;
+          const blockedRes = {
+            ...plan.result,
+            blocked: true,
+            status: 'jump_blocked' as const,
+            warning: warn,
+            message: warn,
+          };
+          set({
+            ikEndEffector: ee,
+            ikTargetWorld: snapToAchieved
+              ? [...plan.result.achievedPositionWorld]
+              : s.ikTargetWorld,
+            ikLastResult: blockedRes,
+            ikWarning: warn,
+            ikTrajectory: null,
+            ikLastBranchKey: s.ikLastBranchKey,
+            runningJoints: { J1: false, J2: false, J3: false, J4: false },
+          });
+          return blockedRes;
+        }
+
+        const obsMove = planSingleObstacleAwareMove({
+          placements: s.components,
+          joints: s.joints,
+          transmissions: s.transmissions,
+          endEffector: ee,
+          targetWorld: target,
+          obstacles: activeObsList,
+          liftHeightM: s.pickPlaceLiftHeightM,
+          solverMode: s.ikSolverMode,
+          pitchMode: s.ikPitchMode,
+          targetPitchRad: (s.ikTargetPitchDeg * Math.PI) / 180,
+          branchPreference: s.ikBranchPreference,
+          preferredBranchKey: s.ikLastBranchKey,
+          j4LockEnabled: s.j4OrientationLockEnabled,
+          j4LockedAngleDeg: s.j4LockedAngleDeg,
+          enforceSafePosture: s.safePostureEnabled,
+          floorSurfaceZM: s.floorSurfaceZM,
+          linkCylinderRadiusM: s.linkCylinderRadiusM,
+        });
+        if (!obsMove.ok) {
+          const blockedRes = {
+            ...plan.result,
+            blocked: true,
+            status: 'jump_blocked' as const,
+            warning: obsMove.warning,
+            message: obsMove.warning,
+          };
+          set({
+            ikEndEffector: ee,
+            ikTargetWorld: snapToAchieved
+              ? [...plan.result.achievedPositionWorld]
+              : s.ikTargetWorld,
+            ikLastResult: blockedRes,
+            ikWarning: obsMove.warning,
+            ikTrajectory: null,
+            ikLastBranchKey: s.ikLastBranchKey,
+            runningJoints: { J1: false, J2: false, J3: false, J4: false },
+          });
+          return blockedRes;
+        }
+        effectiveWaypoints = obsMove.motorWaypoints;
+        effectiveFinalMotors = obsMove.finalMotorAnglesRad;
+        effectiveBranchKey = obsMove.chosenBranchKey ?? effectiveBranchKey;
+        effectiveResult = {
+          ...plan.result,
+          pathType: obsMove.strategy === 'rrt_connect' || obsMove.strategy === 'joint_via'
+            ? 'joint_space'
+            : 'cartesian',
+        };
+      }
+    }
+
     const nextTargetWorld: Vec3 | null = snapToAchieved
-      ? [...plan.result.achievedPositionWorld]
+      ? [...effectiveResult.achievedPositionWorld]
       : s.ikTargetWorld;
 
     const shouldAnimate =
       animate &&
-      plan.motorWaypoints.length > 1 &&
+      effectiveWaypoints.length > 1 &&
       maxOutDelta > (3 * Math.PI) / 180;
 
     if (shouldAnimate) {
       set({
         ikEndEffector: ee,
         ikTargetWorld: nextTargetWorld,
-        ikLastResult: plan.result,
+        ikLastResult: effectiveResult,
         ikWarning: null,
         ikTrajectory: {
-          activeJointIds: [...plan.result.activeJointIds],
-          waypoints: [startMotors, ...plan.motorWaypoints],
+          activeJointIds: [...effectiveResult.activeJointIds],
+          waypoints: [startMotors, ...effectiveWaypoints],
           segmentIndex: 0,
           segmentProgress: 0,
           maxOutputSpeedRadPerSec: Math.PI / 2,
         },
-        ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
+        ikLastBranchKey: effectiveBranchKey,
         runningJoints: { J1: false, J2: false, J3: false, J4: false },
         pickPlacePlaying: false,
         pickPlaceDirty: true,
         pickPlaceTimeSec: 0,
         pickPlaceLimitPreview: null,
       });
-      return plan.result;
+      return effectiveResult;
     }
 
     const nextJoints = { ...s.joints };
     const nextWarnings = { ...s.jointWarnings };
-    for (const jid of plan.result.activeJointIds) {
-      const solvedMotor = plan.finalMotorAnglesRad?.[jid];
+    for (const jid of effectiveResult.activeJointIds) {
+      const solvedMotor = effectiveFinalMotors?.[jid];
       if (solvedMotor !== undefined && Number.isFinite(solvedMotor)) {
         nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: solvedMotor };
       }
@@ -1630,16 +1964,16 @@ export const useAppStore = create<AppStore>((set, get) => ({
       joints: nextJoints,
       jointWarnings: nextWarnings,
       runningJoints: { J1: false, J2: false, J3: false, J4: false },
-      ikLastResult: plan.result,
+      ikLastResult: effectiveResult,
       ikWarning: null,
       ikTrajectory: null,
-      ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
+      ikLastBranchKey: effectiveBranchKey,
       pickPlacePlaying: false,
       pickPlaceDirty: true,
       pickPlaceTimeSec: 0,
       pickPlaceLimitPreview: null,
     });
-    return plan.result;
+    return effectiveResult;
   },
 
   stepIkTrajectory: (dtSec) => {
@@ -1739,30 +2073,137 @@ export const useAppStore = create<AppStore>((set, get) => ({
   cancelIkTrajectory: () => set({ ikTrajectory: null }),
   clearIkWarning: () => set({ ikWarning: null }),
 
-  setPickPointWorld: (pos) => {
+  setPickPointWorld: (pos, options) => {
+    const s = get();
     const safe: Vec3 = [pos[0], pos[1], pos[2]];
-    if (!safe.every((v) => Number.isFinite(v))) return;
+    if (!safe.every((v) => Number.isFinite(v))) {
+      return { accepted: false, point: s.pickPointWorld, warning: 'Invalid Pick coordinates.' };
+    }
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    const safeSphere =
+      s.cadStatus === 'loaded' && ee
+        ? computeSafeWorkspaceSphere({
+            placements: s.components,
+            joints: s.joints,
+            transmissions: s.transmissions,
+            endEffector: ee,
+            floorSurfaceZM: s.floorSurfaceZM,
+            linkRadiusM: s.linkCylinderRadiusM,
+          })
+        : null;
+
+    if (safeSphere && ee) {
+      const evalRes = evaluatePointInSafeWorkspace(safe, safeSphere, {
+        placements: s.components,
+        joints: s.joints,
+        transmissions: s.transmissions,
+        endEffector: ee,
+        pitchMode: s.j4OrientationLockEnabled ? 'fixed' : s.ikPitchMode,
+        targetPitchRad:
+          ((s.j4OrientationLockEnabled ? s.j4LockedAngleDeg : s.ikTargetPitchDeg) * Math.PI) / 180,
+        enforceSafePosture: s.safePostureEnabled,
+        j4LockEnabled: s.j4OrientationLockEnabled,
+        j4LockedAngleDeg: s.j4LockedAngleDeg,
+        linkRadiusM: s.linkCylinderRadiusM,
+      });
+      if (!evalRes.safe) {
+        if (options?.clampToSafe) {
+          const warn = `Pick (P1) constrained to safe 3D sphere — ${evalRes.reason}`;
+          set({
+            pickPointWorld: evalRes.nearestSafePoint,
+            pickPlaceSafeZoneWarning: warn,
+            pickPlaceDirty: true,
+            pickPlacePlaying: false,
+          });
+          return { accepted: true, point: evalRes.nearestSafePoint, warning: warn };
+        }
+        const warn = `Pick (P1) rejected — ${evalRes.reason}`;
+        set({ pickPlaceSafeZoneWarning: warn });
+        return { accepted: false, point: s.pickPointWorld, warning: warn };
+      }
+    }
+
     set({
       pickPointWorld: safe,
+      pickPlaceSafeZoneWarning: null,
       pickPlaceDirty: true,
       pickPlacePlaying: false,
     });
+    return { accepted: true, point: safe, warning: null };
   },
 
-  setPlacePointWorld: (pos) => {
+  setPlacePointWorld: (pos, options) => {
+    const s = get();
     const safe: Vec3 = [pos[0], pos[1], pos[2]];
-    if (!safe.every((v) => Number.isFinite(v))) return;
+    if (!safe.every((v) => Number.isFinite(v))) {
+      return { accepted: false, point: s.placePointWorld, warning: 'Invalid Place coordinates.' };
+    }
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    const safeSphere =
+      s.cadStatus === 'loaded' && ee
+        ? computeSafeWorkspaceSphere({
+            placements: s.components,
+            joints: s.joints,
+            transmissions: s.transmissions,
+            endEffector: ee,
+            floorSurfaceZM: s.floorSurfaceZM,
+            linkRadiusM: s.linkCylinderRadiusM,
+          })
+        : null;
+
+    if (safeSphere && ee) {
+      const evalRes = evaluatePointInSafeWorkspace(safe, safeSphere, {
+        placements: s.components,
+        joints: s.joints,
+        transmissions: s.transmissions,
+        endEffector: ee,
+        pitchMode: s.j4OrientationLockEnabled ? 'fixed' : s.ikPitchMode,
+        targetPitchRad:
+          ((s.j4OrientationLockEnabled ? s.j4LockedAngleDeg : s.ikTargetPitchDeg) * Math.PI) / 180,
+        enforceSafePosture: s.safePostureEnabled,
+        j4LockEnabled: s.j4OrientationLockEnabled,
+        j4LockedAngleDeg: s.j4LockedAngleDeg,
+        linkRadiusM: s.linkCylinderRadiusM,
+      });
+      if (!evalRes.safe) {
+        if (options?.clampToSafe) {
+          const warn = `Place (P2) constrained to safe 3D sphere — ${evalRes.reason}`;
+          set({
+            placePointWorld: evalRes.nearestSafePoint,
+            pickPlaceSafeZoneWarning: warn,
+            pickPlaceDirty: true,
+            pickPlacePlaying: false,
+          });
+          return { accepted: true, point: evalRes.nearestSafePoint, warning: warn };
+        }
+        const warn = `Place (P2) rejected — ${evalRes.reason}`;
+        set({ pickPlaceSafeZoneWarning: warn });
+        return { accepted: false, point: s.placePointWorld, warning: warn };
+      }
+    }
+
     set({
       placePointWorld: safe,
+      pickPlaceSafeZoneWarning: null,
       pickPlaceDirty: true,
       pickPlacePlaying: false,
     });
+    return { accepted: true, point: safe, warning: null };
   },
+
+  clearPickPlaceSafeZoneWarning: () => set({ pickPlaceSafeZoneWarning: null }),
 
   swapPickPlacePoints: () =>
     set((s) => ({
       pickPointWorld: [...s.placePointWorld],
       placePointWorld: [...s.pickPointWorld],
+      pickPlaceSafeZoneWarning: null,
       pickPlaceDirty: true,
       pickPlacePlaying: false,
     })),
@@ -1775,12 +2216,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         : getDefaultEndEffector(s.components, s.joints, s.transmissions);
     const tcp = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
     if (!tcp) return;
-    set({
-      ikEndEffector: ee,
-      pickPointWorld: tcp,
-      pickPlaceDirty: true,
-      pickPlacePlaying: false,
-    });
+    set({ ikEndEffector: ee });
+    get().setPickPointWorld(tcp);
   },
 
   setPlaceFromCurrentTcp: () => {
@@ -1791,12 +2228,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         : getDefaultEndEffector(s.components, s.joints, s.transmissions);
     const tcp = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
     if (!tcp) return;
-    set({
-      ikEndEffector: ee,
-      placePointWorld: tcp,
-      pickPlaceDirty: true,
-      pickPlacePlaying: false,
-    });
+    set({ ikEndEffector: ee });
+    get().setPlacePointWorld(tcp);
   },
 
   setPickPlaceOptions: (opts) => {
@@ -1865,6 +2298,26 @@ export const useAppStore = create<AppStore>((set, get) => ({
           runningJoints: { J1: false, J2: false, J3: false, J4: false },
         };
       }
+      if (target === 'obstacle_move' || target === 'obstacle_scale') {
+        const list = [...s.pickPlaceObstacles];
+        let selId = s.selectedObstacleId ?? list[0]?.id ?? null;
+        if (selId) {
+          const idx = list.findIndex((o) => o.id === selId);
+          if (idx >= 0 && !list[idx].enabled) {
+            list[idx] = { ...list[idx], enabled: true };
+          }
+        }
+        const synced = getSyncedSelectedObstacle(list, selId, s.linkCylinderRadiusM);
+        return {
+          pickPlaceGizmoTarget: target,
+          pickPlaceObstacles: list,
+          selectedObstacleId: synced.selectedId,
+          pickPlaceObstacle: synced.selected,
+          ikEnabled: false,
+          pickPlacePlaying: false,
+          pickPlaceLimitPreview: null,
+        };
+      }
       return {
         pickPlaceGizmoTarget: target,
         ikEnabled: target !== 'none' ? false : s.ikEnabled,
@@ -1903,6 +2356,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       profileType: s.pickPlaceProfileType,
       motorMaxRpmLimits: s.motorMaxRpmLimits,
       jointAngleLimits,
+      obstacles: syncObstaclesWithRadius(s.pickPlaceObstacles, s.linkCylinderRadiusM),
+      floorSurfaceZM: s.floorSurfaceZM,
+      linkCylinderRadiusM: s.linkCylinderRadiusM,
     });
 
     set({
@@ -2099,6 +2555,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
                   profileType: s.pickPlaceProfileType,
                   motorMaxRpmLimits: s.motorMaxRpmLimits,
                   jointAngleLimits: buildActiveJointAngleLimitsMap(s.pickPlaceJointAngleLimits),
+                  obstacles: syncObstaclesWithRadius(s.pickPlaceObstacles, s.linkCylinderRadiusM),
+                  floorSurfaceZM: s.floorSurfaceZM,
+                  linkCylinderRadiusM: s.linkCylinderRadiusM,
                 })
               : null;
             if (loopPlan && loopPlan.valid && loopPlan.totalDurationSec > 1e-6) {
@@ -2239,8 +2698,49 @@ export const useAppStore = create<AppStore>((set, get) => ({
       set({ pickPlaceLimitPreview: null });
       return;
     }
+    const s = get();
+    let finalPreview = preview;
+    const joint = s.joints[preview.jointId];
+    const tx = joint?.transmissionId ? s.transmissions[joint.transmissionId] : undefined;
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    if (joint && tx && ee && isJointConfigured(joint, s.transmissions)) {
+      const candMotor = defaultTransmissionModel.invertOutputAngle(
+        (preview.angleDeg * Math.PI) / 180,
+        {
+          ratio: tx.ratio,
+          direction: joint.direction,
+          zeroOffsetRad: joint.zeroOffset,
+        },
+      );
+      const candJoints: Record<JointId, JointDef> = {
+        ...s.joints,
+        [preview.jointId]: { ...joint, limits: null, motorAngleRad: candMotor },
+      };
+      const floorRes = clampJointMoveAboveFloor({
+        placements: s.components,
+        prevJoints: s.joints,
+        candidateJoints: candJoints,
+        transmissions: s.transmissions,
+        endEffector: ee,
+        floorSurfaceZM: s.floorSurfaceZM,
+        linkRadiusM: s.linkCylinderRadiusM,
+      });
+      if (floorRes.clamped) {
+        const clampedOut = computeJointOutput(
+          { ...floorRes.joints[preview.jointId], limits: null },
+          s.transmissions,
+        ).outputAngleRad;
+        finalPreview = {
+          ...preview,
+          angleDeg: (clampedOut * 180) / Math.PI,
+        };
+      }
+    }
     set({
-      pickPlaceLimitPreview: preview,
+      pickPlaceLimitPreview: finalPreview,
       pickPlacePlaying: false,
       runningJoints: { J1: false, J2: false, J3: false, J4: false },
       liveMotorRpm: createEmptyMotorRpm(),
@@ -2362,6 +2862,336 @@ export const useAppStore = create<AppStore>((set, get) => ({
       statusMessage: `Deleted angle limit slot "${target.name}".`,
     });
   },
+
+  setPickPlaceObstacle: (patch, options) => {
+    const s = get();
+    const targetId = s.selectedObstacleId ?? s.pickPlaceObstacles[0]?.id ?? null;
+    if (!targetId) {
+      if (patch.enabled === false) return;
+      const created = get().addObstacleCube(patch);
+      if (patch.linkCylinderRadiusM !== undefined) {
+        get().setLinkCylinderRadiusM(patch.linkCylinderRadiusM, options);
+      }
+      if ((options?.regenerate ?? true) && get().motionTab === 'path' && get().pickPlacePlan !== null) {
+        get().generatePickPlacePath();
+      }
+      void created;
+      return;
+    }
+    get().updateObstacleCube(targetId, patch, options);
+  },
+
+  selectObstacle: (id) =>
+    set((s) => {
+      if (id === null) {
+        return {
+          selectedObstacleId: null,
+          pickPlaceGizmoTarget:
+            s.pickPlaceGizmoTarget === 'obstacle_move' ||
+            s.pickPlaceGizmoTarget === 'obstacle_scale'
+              ? 'none'
+              : s.pickPlaceGizmoTarget,
+        };
+      }
+      const synced = getSyncedSelectedObstacle(
+        s.pickPlaceObstacles,
+        id,
+        s.linkCylinderRadiusM,
+      );
+      return {
+        selectedObstacleId: synced.selectedId,
+        pickPlaceObstacle: synced.selected,
+      };
+    }),
+
+  addObstacleCube: (patch) => {
+    const s = get();
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    let armCylinders;
+    if (ee) {
+      const fk = computeForwardKinematics(s.components, s.joints, s.transmissions);
+      armCylinders = extractArmCylinders(s.components, fk, ee, s.linkCylinderRadiusM).cylinders;
+    }
+    const created = createSmartObstacleCube({
+      existing: s.pickPlaceObstacles,
+      pickWorld: s.pickPointWorld,
+      placeWorld: s.placePointWorld,
+      linkCylinderRadiusM: s.linkCylinderRadiusM,
+      armCylinders,
+      patch,
+      seed: ++obstaclePresetSeed,
+    });
+    const nextList = [...s.pickPlaceObstacles, created];
+    set({
+      pickPlaceObstacles: nextList,
+      selectedObstacleId: created.id,
+      pickPlaceObstacle: created,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+      statusMessage: `Added ${created.name}.`,
+    });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+    return created;
+  },
+
+  generateObstaclePreset: (preset) => {
+    const s = get();
+    const ee =
+      s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+        ? s.ikEndEffector
+        : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+    let armCylinders;
+    if (ee) {
+      const fk = computeForwardKinematics(s.components, s.joints, s.transmissions);
+      armCylinders = extractArmCylinders(s.components, fk, ee, s.linkCylinderRadiusM).cylinders;
+    }
+    const nextList = generateObstaclePresetCubes(preset, {
+      pickWorld: s.pickPointWorld,
+      placeWorld: s.placePointWorld,
+      linkCylinderRadiusM: s.linkCylinderRadiusM,
+      armCylinders,
+      seed: ++obstaclePresetSeed,
+    });
+    const synced = getSyncedSelectedObstacle(
+      nextList,
+      nextList[0]?.id ?? null,
+      s.linkCylinderRadiusM,
+    );
+    set({
+      pickPlaceObstacles: nextList,
+      selectedObstacleId: synced.selectedId,
+      pickPlaceObstacle: synced.selected,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+      statusMessage: `Generated ${preset.replace('_', ' ')} (${nextList.length} cubes).`,
+    });
+    if (get().motionTab === 'path') {
+      get().generatePickPlacePath();
+    }
+  },
+
+  updateObstacleCube: (id, patch, options) => {
+    const s = get();
+    const idx = s.pickPlaceObstacles.findIndex((o) => o.id === id);
+    if (idx < 0) return;
+
+    const nextRadius =
+      patch.linkCylinderRadiusM !== undefined && Number.isFinite(patch.linkCylinderRadiusM)
+        ? Math.max(
+            MIN_LINK_CYLINDER_RADIUS_M,
+            Math.min(MAX_LINK_CYLINDER_RADIUS_M, patch.linkCylinderRadiusM),
+          )
+        : s.linkCylinderRadiusM;
+    const prevItem = s.pickPlaceObstacles[idx];
+    const san = sanitizeObstacleCube({ ...patch, linkCylinderRadiusM: nextRadius }, prevItem);
+    const updatedItem: ObstacleCubeItem = {
+      ...san,
+      id: prevItem.id,
+      name: patch.name?.trim() || prevItem.name,
+    };
+    const nextList = syncObstaclesWithRadius(
+      s.pickPlaceObstacles.map((o, i) => (i === idx ? updatedItem : o)),
+      nextRadius,
+    );
+    const synced = getSyncedSelectedObstacle(
+      nextList,
+      s.selectedObstacleId ?? id,
+      nextRadius,
+    );
+    const nextGizmo =
+      !updatedItem.enabled &&
+      s.selectedObstacleId === id &&
+      (s.pickPlaceGizmoTarget === 'obstacle_move' ||
+        s.pickPlaceGizmoTarget === 'obstacle_scale')
+        ? 'none'
+        : s.pickPlaceGizmoTarget;
+
+    // Dynamic mid-playback reactive avoidance across ALL enabled cubes
+    if (s.pickPlacePlaying && s.pickPlacePlan && s.pickPlacePlan.valid) {
+      const ee =
+        s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+          ? s.ikEndEffector
+          : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+      if (ee) {
+        const remCheck = isRemainingPlanClearOfObstacle(
+          s.pickPlacePlan,
+          s.pickPlaceTimeSec,
+          s.components,
+          s.joints,
+          s.transmissions,
+          ee,
+          nextList,
+        );
+        if (remCheck.clear) {
+          set({
+            pickPlaceObstacles: nextList,
+            selectedObstacleId: synced.selectedId,
+            pickPlaceObstacle: synced.selected,
+            linkCylinderRadiusM: nextRadius,
+            pickPlaceGizmoTarget: nextGizmo,
+          });
+          return;
+        }
+        const curPhase = evaluatePickPlacePlan(s.pickPlacePlan, s.pickPlaceTimeSec).phase;
+        const startAtPhase: 'approach_pick' | 'transit' | 'retreat_place' =
+          curPhase === 'approach_pick' || curPhase === 'descend_pick' || curPhase === 'pick_dwell'
+            ? 'approach_pick'
+            : curPhase === 'place_dwell' || curPhase === 'retreat_place'
+              ? 'retreat_place'
+              : 'transit';
+        const replan = planPickAndPlace({
+          placements: s.components,
+          joints: s.joints,
+          transmissions: s.transmissions,
+          endEffector: ee,
+          pickWorld: s.pickPointWorld,
+          placeWorld: s.placePointWorld,
+          liftHeightM: s.pickPlaceLiftHeightM,
+          dwellSec: s.pickPlaceDwellSec,
+          returnToApproach: s.pickPlaceReturnToApproach,
+          motionLimits: DEFAULT_MOTION_LIMITS,
+          solverMode: s.ikSolverMode,
+          pitchMode: s.ikPitchMode,
+          targetPitchRad: (s.ikTargetPitchDeg * Math.PI) / 180,
+          branchPreference: s.ikBranchPreference,
+          preferredBranchKey: s.ikLastBranchKey,
+          j4LockEnabled: s.j4OrientationLockEnabled,
+          j4LockedAngleDeg: s.j4LockedAngleDeg,
+          enforceSafePosture: s.safePostureEnabled,
+          profileType: s.pickPlaceProfileType,
+          motorMaxRpmLimits: s.motorMaxRpmLimits,
+          jointAngleLimits: buildActiveJointAngleLimitsMap(s.pickPlaceJointAngleLimits),
+          obstacles: nextList,
+          floorSurfaceZM: s.floorSurfaceZM,
+          linkCylinderRadiusM: nextRadius,
+          startAtPhase,
+        });
+        set({
+          pickPlaceObstacles: nextList,
+          selectedObstacleId: synced.selectedId,
+          pickPlaceObstacle: synced.selected,
+          linkCylinderRadiusM: nextRadius,
+          pickPlaceGizmoTarget: nextGizmo,
+          pickPlacePlan: replan,
+          pickPlaceDirty: false,
+          pickPlaceTimeSec: 0,
+          pickPlacePlaying: replan.valid,
+          liveMotorRpm: replan.valid ? s.liveMotorRpm : createEmptyMotorRpm(),
+        });
+        return;
+      }
+    }
+
+    set({
+      pickPlaceObstacles: nextList,
+      selectedObstacleId: synced.selectedId,
+      pickPlaceObstacle: synced.selected,
+      linkCylinderRadiusM: nextRadius,
+      pickPlaceGizmoTarget: nextGizmo,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+    });
+    if ((options?.regenerate ?? true) && get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  removeObstacleCube: (id) => {
+    const s = get();
+    const nextList = s.pickPlaceObstacles.filter((o) => o.id !== id);
+    const synced = getSyncedSelectedObstacle(
+      nextList,
+      s.selectedObstacleId === id ? null : s.selectedObstacleId,
+      s.linkCylinderRadiusM,
+    );
+    const nextGizmo =
+      nextList.length === 0 &&
+      (s.pickPlaceGizmoTarget === 'obstacle_move' ||
+        s.pickPlaceGizmoTarget === 'obstacle_scale')
+        ? 'none'
+        : s.pickPlaceGizmoTarget;
+    set({
+      pickPlaceObstacles: nextList,
+      selectedObstacleId: synced.selectedId,
+      pickPlaceObstacle: synced.selected,
+      pickPlaceGizmoTarget: nextGizmo,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+    });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  clearAllObstacles: () => {
+    set((s) => ({
+      pickPlaceObstacles: [],
+      selectedObstacleId: null,
+      pickPlaceObstacle: getSyncedSelectedObstacle([], null, s.linkCylinderRadiusM).selected,
+      pickPlaceGizmoTarget:
+        s.pickPlaceGizmoTarget === 'obstacle_move' ||
+        s.pickPlaceGizmoTarget === 'obstacle_scale'
+          ? 'none'
+          : s.pickPlaceGizmoTarget,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+    }));
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  setLinkCylinderRadiusM: (radiusM, options) => {
+    if (!Number.isFinite(radiusM)) return;
+    const clamped = Math.max(
+      MIN_LINK_CYLINDER_RADIUS_M,
+      Math.min(MAX_LINK_CYLINDER_RADIUS_M, radiusM),
+    );
+    set((s) => {
+      const nextList = syncObstaclesWithRadius(s.pickPlaceObstacles, clamped);
+      const synced = getSyncedSelectedObstacle(nextList, s.selectedObstacleId, clamped);
+      return {
+        linkCylinderRadiusM: clamped,
+        pickPlaceObstacles: nextList,
+        selectedObstacleId: synced.selectedId,
+        pickPlaceObstacle: synced.selected,
+        pickPlaceDirty: true,
+        pickPlacePlaying: false,
+        liveMotorRpm: createEmptyMotorRpm(),
+      };
+    });
+    if ((options?.regenerate ?? true) && get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  resetPickPlaceObstacle: () => {
+    const def = createDefaultObstacleItem(DEFAULT_LINK_CYLINDER_RADIUS_M);
+    set({
+      pickPlaceObstacles: [def],
+      selectedObstacleId: def.id,
+      pickPlaceObstacle: def,
+      linkCylinderRadiusM: DEFAULT_LINK_CYLINDER_RADIUS_M,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+    });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  toggleShowLinkCylinders: () => set((s) => ({ showLinkCylinders: !s.showLinkCylinders })),
 
   setHardwarePanelOpen: (hardwarePanelOpen) => set({ hardwarePanelOpen }),
   setHardwareState: (hardwareState, error = null) =>
