@@ -1,6 +1,7 @@
 import {
   computeEndEffectorWorldPose,
   computeForwardKinematics,
+  isJointConfigured,
 } from '../kinematics/KinematicsEngine';
 import {
   extract4DofGeometry,
@@ -44,10 +45,14 @@ import type {
   IkBranchPreference,
   IkPitchMode,
   IkSolverMode,
+  JointAngleLimitPreview,
+  JointAngleStats,
   JointDef,
   JointId,
+  JointLimits,
   MotionProfileType,
   MotorRpmStats,
+  PathJointAngleLimit,
   PickPlaceMotionLimits,
   PickPlacePhase,
   PickPlacePhaseSegment,
@@ -73,6 +78,69 @@ export const DEFAULT_MOTOR_MAX_RPM_LIMITS: Record<JointId, number> = {
   J3: 250,
   J4: 60,
 };
+
+export const PATH_JOINT_ANGLE_SLIDER_MIN_DEG = -360;
+export const PATH_JOINT_ANGLE_SLIDER_MAX_DEG = 360;
+
+export const DEFAULT_PATH_JOINT_ANGLE_LIMIT: PathJointAngleLimit = {
+  enabled: false,
+  minDeg: -180,
+  maxDeg: 180,
+};
+
+export function createDefaultPathJointAngleLimits(): Record<JointId, PathJointAngleLimit> {
+  return {
+    J1: { ...DEFAULT_PATH_JOINT_ANGLE_LIMIT },
+    J2: { ...DEFAULT_PATH_JOINT_ANGLE_LIMIT },
+    J3: { ...DEFAULT_PATH_JOINT_ANGLE_LIMIT },
+    J4: { ...DEFAULT_PATH_JOINT_ANGLE_LIMIT },
+  };
+}
+
+export function createEmptyJointAngleStats(): Record<JointId, JointAngleStats> {
+  return {
+    J1: { minDeg: 0, maxDeg: 0 },
+    J2: { minDeg: 0, maxDeg: 0 },
+    J3: { minDeg: 0, maxDeg: 0 },
+    J4: { minDeg: 0, maxDeg: 0 },
+  };
+}
+
+/**
+ * Returns a temporary joint map with the previewed joint placed at the exact
+ * requested output angle (in degrees), bypassing Layer 4 mechanical limits so
+ * the user can inspect any angle while adjusting path limits without mutating
+ * the robot's real/start joint state.
+ */
+export function applyJointAngleLimitPreview(
+  joints: Record<JointId, JointDef>,
+  transmissions: Record<string, TransmissionDef>,
+  preview: JointAngleLimitPreview | null,
+  model: ITransmissionModel = defaultTransmissionModel,
+): Record<JointId, JointDef> {
+  if (!preview || !Number.isFinite(preview.angleDeg)) return joints;
+  const joint = joints[preview.jointId];
+  const tx = joint?.transmissionId ? transmissions[joint.transmissionId] : undefined;
+  if (!joint || !tx || !isJointConfigured(joint, transmissions)) return joints;
+
+  const angleRad = (preview.angleDeg * Math.PI) / 180;
+  const motorAngleRad = model.invertOutputAngle(angleRad, {
+    ratio: tx.ratio,
+    direction: joint.direction,
+    zeroOffsetRad: joint.zeroOffset,
+  });
+
+  return {
+    ...joints,
+    [preview.jointId]: {
+      ...joint,
+      limits: null,
+      motorAngleRad,
+    },
+  };
+}
+
+const RAD_TO_DEG = 180 / Math.PI;
 
 const BASE_AXIS_TRANSIT_CLEARANCE_M = 0.055; // 55 mm horizontal clearance for curved Bezier transit
 const MIN_BEZIER_XY_DIST_M = 0.02;
@@ -113,6 +181,7 @@ export interface PickPlacePlanParams {
   enforceSafePosture?: boolean;
   profileType?: MotionProfileType;
   motorMaxRpmLimits?: Partial<Record<JointId, number>>;
+  jointAngleLimits?: Partial<Record<JointId, JointLimits | null>>;
   model?: ITransmissionModel;
 }
 
@@ -137,6 +206,26 @@ export function createEmptyMotorRpmStats(): Record<JointId, MotorRpmStats> {
     J3: { minRpm: 0, maxRpm: 0, peakAbsRpm: 0 },
     J4: { minRpm: 0, maxRpm: 0, peakAbsRpm: 0 },
   };
+}
+
+export function doMotorAnglesMatch(
+  joints: Record<JointId, JointDef>,
+  targetMotors: Partial<Record<JointId, number>>,
+  transmissions: Record<string, TransmissionDef>,
+  activeJointIds: JointId[],
+  outputToleranceRad = 0.005,
+): boolean {
+  for (const jid of activeJointIds) {
+    const expected = targetMotors[jid];
+    if (expected === undefined || !Number.isFinite(expected)) continue;
+    const j = joints[jid];
+    const tx = j?.transmissionId ? transmissions[j.transmissionId] : undefined;
+    const ratio = tx ? Math.max(tx.ratio, 1e-6) : 1;
+    if (Math.abs(j.motorAngleRad - expected) / ratio > outputToleranceRad) {
+      return false;
+    }
+  }
+  return true;
 }
 
 function dist3(a: Vec3, b: Vec3): number {
@@ -473,6 +562,67 @@ function computePlanMotorRpmStats(plan: PickPlacePlan): Record<JointId, MotorRpm
   return stats;
 }
 
+function computePlanJointAngleStats(
+  plan: PickPlacePlan,
+  joints: Record<JointId, JointDef>,
+  transmissions: Record<string, TransmissionDef>,
+  model: ITransmissionModel,
+): Record<JointId, JointAngleStats> {
+  const stats = createEmptyJointAngleStats();
+  if (!plan.valid || plan.segments.length === 0) return stats;
+
+  const minSeen: Record<JointId, number> = {
+    J1: Infinity,
+    J2: Infinity,
+    J3: Infinity,
+    J4: Infinity,
+  };
+  const maxSeen: Record<JointId, number> = {
+    J1: -Infinity,
+    J2: -Infinity,
+    J3: -Infinity,
+    J4: -Infinity,
+  };
+
+  const recordAt = (t: number) => {
+    const ev = evaluatePickPlacePlan(plan, t);
+    for (const jid of plan.activeJointIds) {
+      const m = ev.motorAnglesRad[jid];
+      const joint = joints[jid];
+      const tx = joint.transmissionId ? transmissions[joint.transmissionId] : undefined;
+      if (m === undefined || !Number.isFinite(m) || !tx) continue;
+      const outDeg =
+        model.apply({
+          motorAngleRad: m,
+          motorVelocityRadPerSec: 0,
+          ratio: tx.ratio,
+          direction: joint.direction,
+          zeroOffsetRad: joint.zeroOffset,
+        }).outputAngleRad * RAD_TO_DEG;
+      if (outDeg < minSeen[jid]) minSeen[jid] = outDeg;
+      if (outDeg > maxSeen[jid]) maxSeen[jid] = outDeg;
+    }
+  };
+
+  const samplesPerSeg = 24;
+  for (const seg of plan.segments) {
+    if (seg.isDwell || seg.durationSec <= 1e-9) {
+      recordAt(seg.startTimeSec);
+      continue;
+    }
+    for (let i = 0; i <= samplesPerSeg; i++) {
+      recordAt(seg.startTimeSec + (i / samplesPerSeg) * seg.durationSec);
+    }
+  }
+
+  for (const jid of ['J1', 'J2', 'J3', 'J4'] as const) {
+    if (Number.isFinite(minSeen[jid]) && Number.isFinite(maxSeen[jid])) {
+      stats[jid] = { minDeg: minSeen[jid], maxDeg: maxSeen[jid] };
+    }
+  }
+  return stats;
+}
+
 function sampleTcpPath(
   plan: PickPlacePlan,
   placements: Record<string, ComponentPlacement>,
@@ -561,6 +711,7 @@ function makeFailedPlan(params: {
     peakOutputAccelRadPerSec2: 0,
     peakOutputJerkRadPerSec3: 0,
     motorRpmStats: createEmptyMotorRpmStats(),
+    jointAngleStats: createEmptyJointAngleStats(),
     tcpPathSamples: [],
     minSigmaMPerRad: params.minSigmaMPerRad,
   };
@@ -733,6 +884,14 @@ function planSmoothBezierLeg(params: {
 
     if (res.status !== 'reached') return { ok: false };
 
+    for (const jid of activeJointIds) {
+      const lim = joints[jid].limits;
+      const out = res.solvedOutputAnglesRad[jid];
+      if (lim != null && out !== undefined && (out < lim.min - 1e-5 || out > lim.max + 1e-5)) {
+        return { ok: false };
+      }
+    }
+
     const nextBranch =
       res.branches && res.selectedBranchIndex !== undefined
         ? res.branches[res.selectedBranchIndex]
@@ -821,6 +980,7 @@ export function planPickAndPlace(params: PickPlacePlanParams): PickPlacePlan {
     enforceSafePosture = true,
     profileType = 'scurve',
     motorMaxRpmLimits,
+    jointAngleLimits,
     model = defaultTransmissionModel,
   } = params;
 
@@ -864,10 +1024,83 @@ export function planPickAndPlace(params: PickPlacePlanParams): PickPlacePlan {
     });
   }
 
-  const ratios = getJointRatios(joints, transmissions, activeJointIds);
+  // Build effectiveJoints by intersecting existing Layer 4 joint.limits with path jointAngleLimits
+  const effectiveJoints: Record<JointId, JointDef> = { ...joints };
+  if (jointAngleLimits) {
+    for (const jid of ['J1', 'J2', 'J3', 'J4'] as const) {
+      const pathLim = jointAngleLimits[jid];
+      if (pathLim == null) continue;
+      if (!Number.isFinite(pathLim.min) || !Number.isFinite(pathLim.max) || pathLim.min >= pathLim.max) {
+        return makeFailedPlan({
+          activeJointIds,
+          pickWorld,
+          placeWorld,
+          pickApproachWorld,
+          placeApproachWorld,
+          startMotorAnglesRad,
+          failedPhase: 'approach_pick',
+          warning: `Invalid path angle limit for ${jid}: lower bound must be less than upper bound.`,
+          profileType,
+          segments: [],
+          totalDurationSec: 0,
+          minSigmaMPerRad: 0,
+        });
+      }
+      const baseLim = joints[jid].limits;
+      if (baseLim != null) {
+        const min = Math.max(baseLim.min, pathLim.min);
+        const max = Math.min(baseLim.max, pathLim.max);
+        if (min >= max) {
+          return makeFailedPlan({
+            activeJointIds,
+            pickWorld,
+            placeWorld,
+            pickApproachWorld,
+            placeApproachWorld,
+            startMotorAnglesRad,
+            failedPhase: 'approach_pick',
+            warning: `Path angle limit for ${jid} conflicts with joint mechanical limit.`,
+            profileType,
+            segments: [],
+            totalDurationSec: 0,
+            minSigmaMPerRad: 0,
+          });
+        }
+        effectiveJoints[jid] = { ...joints[jid], limits: { min, max } };
+      } else {
+        effectiveJoints[jid] = { ...joints[jid], limits: { min: pathLim.min, max: pathLim.max } };
+      }
+    }
+  }
+
+  // Validate true current start pose against effective limits before clamping
+  const startFkRaw = computeForwardKinematics(placements, joints, transmissions, model);
+  for (const jid of activeJointIds) {
+    const lim = effectiveJoints[jid].limits;
+    if (lim == null) continue;
+    const curOut = startFkRaw.jointStates[jid].outputAngleRad;
+    if (curOut < lim.min - 1e-4 || curOut > lim.max + 1e-4) {
+      return makeFailedPlan({
+        activeJointIds,
+        pickWorld,
+        placeWorld,
+        pickApproachWorld,
+        placeApproachWorld,
+        startMotorAnglesRad,
+        failedPhase: 'approach_pick',
+        warning: `Start pose exceeds ${jid} angle limit (${(curOut * RAD_TO_DEG).toFixed(1)}° outside [${(lim.min * RAD_TO_DEG).toFixed(0)}°, ${(lim.max * RAD_TO_DEG).toFixed(0)}°]). Move ${jid} inside limits or widen bounds.`,
+        profileType,
+        segments: [],
+        totalDurationSec: 0,
+        minSigmaMPerRad: 0,
+      });
+    }
+  }
+
+  const ratios = getJointRatios(effectiveJoints, transmissions, activeJointIds);
   const segments: PickPlacePhaseSegment[] = [];
   let cursorTime = 0;
-  let currJoints = joints;
+  let currJoints = effectiveJoints;
   let currBranchKey: string | null = preferredBranchKey;
   let minSigmaOverall = Infinity;
   let peakSpeed = 0;
@@ -1167,16 +1400,18 @@ export function planPickAndPlace(params: PickPlacePlanParams): PickPlacePlan {
     peakOutputAccelRadPerSec2: peakAccel,
     peakOutputJerkRadPerSec3: peakJerk,
     motorRpmStats: createEmptyMotorRpmStats(),
+    jointAngleStats: createEmptyJointAngleStats(),
     tcpPathSamples: [],
     minSigmaMPerRad: Number.isFinite(minSigmaOverall) ? minSigmaOverall : 0,
   };
 
   plan.motorRpmStats = computePlanMotorRpmStats(plan);
+  plan.jointAngleStats = computePlanJointAngleStats(plan, effectiveJoints, transmissions, model);
 
   const { samples, totalDistanceM } = sampleTcpPath(
     plan,
     placements,
-    joints,
+    effectiveJoints,
     transmissions,
     endEffector,
     model,

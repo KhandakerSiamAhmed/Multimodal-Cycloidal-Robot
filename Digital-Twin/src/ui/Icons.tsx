@@ -328,3 +328,23 @@ export function IconSmartphone(props: IconProps) {
     </Svg>
   );
 }
+
+export function IconDownload(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <path d="M8 2.5v7.5" />
+      <polyline points="5 7.5 8 10.5 11 7.5" />
+      <path d="M2.5 11.5v1.5a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1v-1.5" />
+    </Svg>
+  );
+}
+
+export function IconTrash(props: IconProps) {
+  return (
+    <Svg {...props}>
+      <line x1="2.5" y1="4.2" x2="13.5" y2="4.2" />
+      <path d="M5.8 4.2V2.8a.8.8 0 0 1 .8-.8h2.8a.8.8 0 0 1 .8.8v1.4" />
+      <path d="M4.2 4.2l.7 8.5a1 1 0 0 0 1 .9h4.2a1 1 0 0 0 1-.9l.7-8.5" />
+    </Svg>
+  );
+}

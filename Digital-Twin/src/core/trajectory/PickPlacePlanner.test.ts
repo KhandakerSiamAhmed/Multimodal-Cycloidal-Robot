@@ -16,8 +16,10 @@ import {
   solveJ4ForGroundPitch,
 } from '../kinematics/J4OrientationLock';
 import {
+  applyJointAngleLimitPreview,
   DEFAULT_PICK_WORLD_M,
   DEFAULT_PLACE_WORLD_M,
+  doMotorAnglesMatch,
   evaluatePickPlacePlan,
   planPickAndPlace,
 } from './PickPlacePlanner';
@@ -594,5 +596,272 @@ describe('PickPlacePlanner (rev_C)', () => {
       }
       expect(limited.totalDurationSec).toBeGreaterThan(first.totalDurationSec * 0.8);
     }
+  });
+
+  it('enforces per-joint angle limits, reports swept jointAngleStats, and blocks infeasible or conflicting bounds', () => {
+    const scene = loadRevC();
+    const DEG = Math.PI / 180;
+
+    // Wide limits around actual rev_C sweep succeed and keep every sample inside bounds
+    const base = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.25,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+    });
+    expect(base.valid).toBe(true);
+    for (const jid of ['J1', 'J2', 'J3', 'J4'] as const) {
+      expect(base.jointAngleStats[jid].minDeg).toBeLessThanOrEqual(base.jointAngleStats[jid].maxDeg);
+    }
+
+    const paddedLimits = {
+      J1: {
+        min: (base.jointAngleStats.J1.minDeg - 5) * DEG,
+        max: (base.jointAngleStats.J1.maxDeg + 5) * DEG,
+      },
+      J2: {
+        min: (base.jointAngleStats.J2.minDeg - 5) * DEG,
+        max: (base.jointAngleStats.J2.maxDeg + 5) * DEG,
+      },
+      J3: {
+        min: (base.jointAngleStats.J3.minDeg - 5) * DEG,
+        max: (base.jointAngleStats.J3.maxDeg + 5) * DEG,
+      },
+      J4: {
+        min: (base.jointAngleStats.J4.minDeg - 5) * DEG,
+        max: (base.jointAngleStats.J4.maxDeg + 5) * DEG,
+      },
+    };
+    const bounded = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.25,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      jointAngleLimits: paddedLimits,
+    });
+    expect(bounded.valid).toBe(true);
+    for (let i = 0; i <= 24; i++) {
+      const t = (bounded.totalDurationSec * i) / 24;
+      const pose = evaluatePickPlacePlan(bounded, t);
+      for (const jid of ['J1', 'J2', 'J3', 'J4'] as const) {
+        const j = scene.joints[jid];
+        const tx = scene.transmissions[j.transmissionId!];
+        const outRad = (j.direction * (pose.motorAnglesRad[jid] ?? 0)) / tx.ratio + j.zeroOffset;
+        expect(outRad).toBeGreaterThanOrEqual(paddedLimits[jid].min - 1e-3);
+        expect(outRad).toBeLessThanOrEqual(paddedLimits[jid].max + 1e-3);
+      }
+    }
+
+    // Tight J1 limit blocks the path cleanly
+    const blocked = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.25,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      jointAngleLimits: { J1: { min: -5 * DEG, max: 5 * DEG } },
+    });
+    expect(blocked.valid).toBe(false);
+    expect(blocked.blocked).toBe(true);
+    expect(blocked.warning).toBeTruthy();
+
+    // Start pose outside configured path limit fails immediately with explicit warning
+    const startFail = planPickAndPlace({
+      placements: scene.placements,
+      joints: scene.joints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.25,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      jointAngleLimits: { J1: { min: 20 * DEG, max: 90 * DEG } },
+    });
+    expect(startFail.valid).toBe(false);
+    expect(startFail.blocked).toBe(true);
+    expect(startFail.warning).toContain('Start pose exceeds J1');
+
+    // Disjoint Layer 4 + path limits fail cleanly
+    const mechJoints = {
+      ...scene.joints,
+      J1: { ...scene.joints.J1, limits: { min: -30 * DEG, max: 30 * DEG } },
+    };
+    const conflict = planPickAndPlace({
+      placements: scene.placements,
+      joints: mechJoints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.25,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      jointAngleLimits: { J1: { min: 60 * DEG, max: 120 * DEG } },
+    });
+    expect(conflict.valid).toBe(false);
+    expect(conflict.warning).toContain('conflicts with joint mechanical limit');
+
+    // Compatible intersection with Layer 4 limits passes
+    const intersected = planPickAndPlace({
+      placements: scene.placements,
+      joints: {
+        ...scene.joints,
+        J1: { ...scene.joints.J1, limits: { min: -360 * DEG, max: 360 * DEG } },
+      },
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.25,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+      jointAngleLimits: { J1: paddedLimits.J1 },
+    });
+    expect(intersected.valid).toBe(true);
+  });
+
+  it('applyJointAngleLimitPreview poses only the target joint accurately without mutating input or clamping to narrow Layer 4 limits', () => {
+    const scene = loadRevC();
+    const narrowed = {
+      ...scene.joints,
+      J2: {
+        ...scene.joints.J2,
+        direction: -1 as const,
+        zeroOffset: (10 * Math.PI) / 180,
+        limits: { min: (-15 * Math.PI) / 180, max: (15 * Math.PI) / 180 },
+      },
+    };
+    const origJ1Motor = narrowed.J1.motorAngleRad;
+    const origJ2Motor = narrowed.J2.motorAngleRad;
+
+    // Null preview returns original reference
+    expect(applyJointAngleLimitPreview(narrowed, scene.transmissions, null)).toBe(narrowed);
+
+    // Unconfigured joint returns original reference
+    const unconf = {
+      ...narrowed,
+      J4: { ...narrowed.J4, status: 'unconfigured' as const },
+    };
+    expect(
+      applyJointAngleLimitPreview(unconf, scene.transmissions, {
+        jointId: 'J4',
+        bound: 'max',
+        angleDeg: 45,
+      }),
+    ).toBe(unconf);
+
+    // Previewing J2 at -90° bypasses [-15°, 15°] Layer 4 limit, respects direction/zeroOffset/ratio, leaves input untouched
+    const previewed = applyJointAngleLimitPreview(narrowed, scene.transmissions, {
+      jointId: 'J2',
+      bound: 'min',
+      angleDeg: -90,
+    });
+    expect(narrowed.J2.motorAngleRad).toBe(origJ2Motor);
+    expect(previewed.J1.motorAngleRad).toBe(origJ1Motor);
+    expect(previewed.J2.limits).toBeNull();
+    const fk = computeForwardKinematics(scene.placements, previewed, scene.transmissions);
+    expect((fk.jointStates.J2.outputAngleRad * 180) / Math.PI).toBeCloseTo(-90, 4);
+  });
+
+  it('doMotorAnglesMatch accounts for gearbox ratios and plans start cleanly from an IK-moved pose', () => {
+    const scene = loadRevC();
+    const target: Partial<Record<JointId, number>> = {
+      J1: 0.5 * 11,
+      J2: -0.4 * 22,
+      J3: -0.3 * 22,
+      J4: 0.2,
+    };
+    const movedJoints = {
+      ...scene.joints,
+      J1: { ...scene.joints.J1, motorAngleRad: target.J1! },
+      J2: { ...scene.joints.J2, motorAngleRad: target.J2! },
+      J3: { ...scene.joints.J3, motorAngleRad: target.J3! },
+      J4: { ...scene.joints.J4, motorAngleRad: target.J4! },
+    };
+
+    expect(
+      doMotorAnglesMatch(movedJoints, target, scene.transmissions, ['J1', 'J2', 'J3', 'J4']),
+    ).toBe(true);
+
+    // Slight motor drift still within 0.005 rad output tolerance (0.004 * 22 = 0.088 motor rad on J2)
+    const slightDrift = {
+      ...movedJoints,
+      J2: { ...movedJoints.J2, motorAngleRad: target.J2! + 0.004 * 22 },
+    };
+    expect(
+      doMotorAnglesMatch(slightDrift, target, scene.transmissions, ['J1', 'J2', 'J3', 'J4']),
+    ).toBe(true);
+
+    // Output drift > 0.005 rad fails
+    const largerDrift = {
+      ...movedJoints,
+      J2: { ...movedJoints.J2, motorAngleRad: target.J2! + 0.02 * 22 },
+    };
+    expect(
+      doMotorAnglesMatch(largerDrift, target, scene.transmissions, ['J1', 'J2', 'J3', 'J4']),
+    ).toBe(false);
+
+    // Plan starting from moved pose matches moved TCP at t=0, not Home [0,0,0,0]
+    const movedTcp = getTcpAtMotors(scene, target);
+    const plan = planPickAndPlace({
+      placements: scene.placements,
+      joints: movedJoints,
+      transmissions: scene.transmissions,
+      endEffector: GRIPPER_EE,
+      pickWorld: DEFAULT_PICK_WORLD_M,
+      placeWorld: DEFAULT_PLACE_WORLD_M,
+      liftHeightM: 0.08,
+      dwellSec: 0.25,
+      returnToApproach: true,
+      solverMode: 'analytical',
+      pitchMode: 'auto',
+      targetPitchRad: 0,
+      branchPreference: 'auto',
+    });
+    expect(plan.valid).toBe(true);
+    const t0Pose = evaluatePickPlacePlan(plan, 0);
+    const t0Tcp = getTcpAtMotors(scene, t0Pose.motorAnglesRad);
+    expect(
+      Math.hypot(t0Tcp[0] - movedTcp[0], t0Tcp[1] - movedTcp[1], t0Tcp[2] - movedTcp[2]),
+    ).toBeLessThan(0.0005);
   });
 });

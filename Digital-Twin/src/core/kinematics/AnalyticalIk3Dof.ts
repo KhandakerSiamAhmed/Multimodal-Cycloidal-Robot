@@ -86,8 +86,48 @@ function weightedSmoothnessCost(
   return Math.hypot(2.0 * d0, 1.5 * d1, 1.0 * d2);
 }
 
+function wrapToPi(rad: number): number {
+  const m = ((rad + Math.PI) % (2 * Math.PI) + 2 * Math.PI) % (2 * Math.PI);
+  return m - Math.PI;
+}
+
 function unwrapNear(angle: number, reference: number): number {
   return reference + Math.atan2(Math.sin(angle - reference), Math.cos(angle - reference));
+}
+
+function resolveAngleForJoint(rawAngle: number, curAngle: number, joint: JointDef): number {
+  if (joint.limits == null) return unwrapNear(rawAngle, curAngle);
+  const base = wrapToPi(rawAngle);
+  const { min, max } = joint.limits;
+  const twoPi = 2 * Math.PI;
+  const kMin = Math.floor((min - base) / twoPi) - 1;
+  const kMax = Math.ceil((max - base) / twoPi) + 1;
+
+  let bestInRange: number | null = null;
+  let bestInRangeDist = Infinity;
+  let bestOut = base;
+  let bestOutGap = Infinity;
+  let bestOutDist = Infinity;
+
+  for (let k = kMin; k <= kMax; k++) {
+    const cand = base + k * twoPi;
+    const distToCur = Math.abs(cand - curAngle);
+    if (cand >= min - 1e-6 && cand <= max + 1e-6) {
+      if (distToCur < bestInRangeDist) {
+        bestInRange = cand;
+        bestInRangeDist = distToCur;
+      }
+    } else {
+      const gap = Math.max(0, min - cand, cand - max);
+      if (gap < bestOutGap - 1e-9 || (Math.abs(gap - bestOutGap) <= 1e-9 && distToCur < bestOutDist)) {
+        bestOut = cand;
+        bestOutGap = gap;
+        bestOutDist = distToCur;
+      }
+    }
+  }
+
+  return bestInRange !== null ? bestInRange : bestOut;
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -499,9 +539,9 @@ export function solveAnalytical3DofIk(params: Analytical3DofParams): IkSolveResu
     elbowSign: 1 | -1,
     absBeta = Math.PI,
   ): Raw3DofCandidate => {
-    const u1 = j1.limits == null ? unwrapNear(rawT1, curT1) : rawT1;
-    const u2 = j2.limits == null ? unwrapNear(rawT2, curT2) : rawT2;
-    const u3 = j3.limits == null ? unwrapNear(rawT3, curT3) : rawT3;
+    const u1 = resolveAngleForJoint(rawT1, curT1, j1);
+    const u2 = resolveAngleForJoint(rawT2, curT2, j2);
+    const u3 = resolveAngleForJoint(rawT3, curT3, j3);
 
     const rawWithinLimits =
       isWithinLimits(u1, j1) && isWithinLimits(u2, j2) && isWithinLimits(u3, j3);

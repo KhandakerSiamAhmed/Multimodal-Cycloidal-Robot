@@ -99,6 +99,41 @@ function unwrapNear(angle: number, reference: number): number {
   return reference + wrapPi(angle - reference);
 }
 
+function resolveAngleForJoint(rawAngle: number, curAngle: number, joint: JointDef): number {
+  if (joint.limits == null) return unwrapNear(rawAngle, curAngle);
+  const base = wrapPi(rawAngle);
+  const { min, max } = joint.limits;
+  const twoPi = 2 * Math.PI;
+  const kMin = Math.floor((min - base) / twoPi) - 1;
+  const kMax = Math.ceil((max - base) / twoPi) + 1;
+
+  let bestInRange: number | null = null;
+  let bestInRangeDist = Infinity;
+  let bestOut = base;
+  let bestOutGap = Infinity;
+  let bestOutDist = Infinity;
+
+  for (let k = kMin; k <= kMax; k++) {
+    const cand = base + k * twoPi;
+    const distToCur = Math.abs(cand - curAngle);
+    if (cand >= min - 1e-6 && cand <= max + 1e-6) {
+      if (distToCur < bestInRangeDist) {
+        bestInRange = cand;
+        bestInRangeDist = distToCur;
+      }
+    } else {
+      const gap = Math.max(0, min - cand, cand - max);
+      if (gap < bestOutGap - 1e-9 || (Math.abs(gap - bestOutGap) <= 1e-9 && distToCur < bestOutDist)) {
+        bestOut = cand;
+        bestOutGap = gap;
+        bestOutDist = distToCur;
+      }
+    }
+  }
+
+  return bestInRange !== null ? bestInRange : bestOut;
+}
+
 function clamp(val: number, min: number, max: number): number {
   return Math.max(min, Math.min(max, val));
 }
@@ -612,22 +647,24 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
     elbowSign: 1 | -1,
     absBeta = Math.PI,
   ): Raw4DofCandidate => {
-    const u1 = j1.limits == null ? unwrapNear(rawT1, curT1) : rawT1;
-    let u2 = j2.limits == null ? unwrapNear(rawT2, curT2) : rawT2;
-    if (enforceSafePosture && azimuthSide === 'back' && j2.limits == null) {
+    const u1 = resolveAngleForJoint(rawT1, curT1, j1);
+    let u2 = resolveAngleForJoint(rawT2, curT2, j2);
+    if (enforceSafePosture && azimuthSide === 'back') {
       // Swing J2 UP over the top (never downward through the J2 motor and ground plane)
       if (zUpSign < 0 && Math.abs(curT2) < (70 * Math.PI) / 180 && u2 > (30 * Math.PI) / 180) {
-        u2 -= 2 * Math.PI;
+        const alt = u2 - 2 * Math.PI;
+        if (isWithinLimits(alt, j2)) u2 = alt;
       } else if (
         zUpSign > 0 &&
         Math.abs(curT2) < (70 * Math.PI) / 180 &&
         u2 < (-30 * Math.PI) / 180
       ) {
-        u2 += 2 * Math.PI;
+        const alt = u2 + 2 * Math.PI;
+        if (isWithinLimits(alt, j2)) u2 = alt;
       }
     }
-    const u3 = j3.limits == null ? unwrapNear(rawT3, curT3) : rawT3;
-    const u4 = j4.limits == null ? unwrapNear(rawT4, curT4) : rawT4;
+    const u3 = resolveAngleForJoint(rawT3, curT3, j3);
+    const u4 = resolveAngleForJoint(rawT4, curT4, j4);
 
     const rawWithinLimits =
       isWithinLimits(u1, j1) &&
@@ -766,10 +803,10 @@ export function solveAnalytical4DofIk(params: Analytical4DofParams): IkSolveResu
     let best: { score: number; withinLimits: boolean } | null = null;
     for (const s of sols) {
       if (s.elbowSign !== targetElbowSign) continue;
-      const u1 = j1.limits == null ? unwrapNear(s.t1, curT1) : s.t1;
-      const u2 = j2.limits == null ? unwrapNear(s.t2, curT2) : s.t2;
-      const u3 = j3.limits == null ? unwrapNear(s.t3, curT3) : s.t3;
-      const u4 = j4.limits == null ? unwrapNear(s.t4, curT4) : s.t4;
+      const u1 = resolveAngleForJoint(s.t1, curT1, j1);
+      const u2 = resolveAngleForJoint(s.t2, curT2, j2);
+      const u3 = resolveAngleForJoint(s.t3, curT3, j3);
+      const u4 = resolveAngleForJoint(s.t4, curT4, j4);
       const ok =
         isWithinLimits(u1, j1) &&
         isWithinLimits(u2, j2) &&

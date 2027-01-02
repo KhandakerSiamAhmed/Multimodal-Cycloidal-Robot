@@ -916,12 +916,12 @@ describe('rev_C 4-DOF + J4 gripper holder store integration', () => {
     expect(useAppStore.getState().pickPlacePlaying).toBe(true);
     expect(useAppStore.getState().pickPlaceTimeSec).toBeLessThan(0.2);
 
-    // Stop resets to start pose
+    // Stop resets to start pose of the current plan (not default Home)
     useAppStore.getState().stopPickPlacePath(true);
     expect(useAppStore.getState().pickPlacePlaying).toBe(false);
     expect(useAppStore.getState().pickPlaceTimeSec).toBe(0);
     expect(useAppStore.getState().joints.J1.motorAngleRad).toBeCloseTo(
-      plan!.startMotorAnglesRad.J1 ?? 0,
+      useAppStore.getState().pickPlacePlan!.startMotorAnglesRad.J1 ?? 0,
       6,
     );
   });
@@ -1073,5 +1073,313 @@ describe('rev_C 4-DOF + J4 gripper holder store integration', () => {
     useAppStore.getState().setJointMotorVelocityRad('J2', (200 * 2 * Math.PI) / 60);
     const clampedRpm = (useAppStore.getState().joints.J2.motorVelocityRadPerSec * 60) / (2 * Math.PI);
     expect(clampedRpm).toBeCloseTo(80, 3);
+  });
+
+  it('manages per-joint path angle limits with clamping, min<max invariant, deferred drag regen, and reset', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    const pInitial = useAppStore.getState().generatePickPlacePath()!;
+    expect(pInitial.valid).toBe(true);
+    expect(useAppStore.getState().pickPlaceJointAngleLimits.J1.enabled).toBe(false);
+
+    // Editing minDeg with regenerate=false auto-enables, clamps, marks dirty without regenerating
+    useAppStore.getState().setPickPlaceJointAngleLimit('J1', { minDeg: -500 }, { regenerate: false });
+    expect(useAppStore.getState().pickPlaceJointAngleLimits.J1).toEqual({
+      enabled: true,
+      minDeg: -360,
+      maxDeg: 180,
+    });
+    expect(useAppStore.getState().pickPlaceDirty).toBe(true);
+    expect(useAppStore.getState().pickPlacePlan).toBe(pInitial);
+
+    // Enforces min < max when pushing minDeg past maxDeg
+    useAppStore.getState().setPickPlaceJointAngleLimit('J1', { minDeg: 250 }, { regenerate: false });
+    expect(useAppStore.getState().pickPlaceJointAngleLimits.J1.minDeg).toBe(179);
+
+    // Tight limit with default regenerate=true blocks the path automatically
+    useAppStore.getState().setPickPlaceJointAngleLimit('J1', { minDeg: -5, maxDeg: 5 });
+    const pBlocked = useAppStore.getState().pickPlacePlan!;
+    expect(pBlocked.valid).toBe(false);
+    expect(pBlocked.blocked).toBe(true);
+
+    // Reset clears limits and regenerates a valid path
+    useAppStore.getState().resetPickPlaceJointAngleLimits();
+    expect(useAppStore.getState().pickPlaceJointAngleLimits.J1).toEqual({
+      enabled: false,
+      minDeg: -180,
+      maxDeg: 180,
+    });
+    expect(useAppStore.getState().pickPlacePlan?.valid).toBe(true);
+  });
+
+  it('sets and auto-clears pickPlaceLimitPreview without mutating real joint angles', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    const startMotors = {
+      J1: useAppStore.getState().joints.J1.motorAngleRad,
+      J2: useAppStore.getState().joints.J2.motorAngleRad,
+      J3: useAppStore.getState().joints.J3.motorAngleRad,
+      J4: useAppStore.getState().joints.J4.motorAngleRad,
+    };
+
+    useAppStore.getState().generatePickPlacePath();
+    useAppStore.getState().playPickPlacePath();
+    expect(useAppStore.getState().pickPlacePlaying).toBe(true);
+
+    // Activating preview pauses playback and does NOT alter stored joint angles
+    useAppStore.getState().setPickPlaceLimitPreview({
+      jointId: 'J2',
+      bound: 'min',
+      angleDeg: -90,
+    });
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    expect(useAppStore.getState().pickPlaceLimitPreview).toEqual({
+      jointId: 'J2',
+      bound: 'min',
+      angleDeg: -90,
+    });
+    expect(useAppStore.getState().joints.J2.motorAngleRad).toBe(startMotors.J2);
+
+    // Auto-clears on playPickPlacePath
+    useAppStore.getState().playPickPlacePath();
+    expect(useAppStore.getState().pickPlaceLimitPreview).toBeNull();
+
+    // Auto-clears on homeAllJoints
+    useAppStore.getState().setPickPlaceLimitPreview({
+      jointId: 'J1',
+      bound: 'max',
+      angleDeg: 45,
+    });
+    useAppStore.getState().homeAllJoints();
+    expect(useAppStore.getState().pickPlaceLimitPreview).toBeNull();
+
+    // Auto-clears when leaving Pick & Place tab
+    useAppStore.getState().setPickPlaceLimitPreview({
+      jointId: 'J3',
+      bound: 'min',
+      angleDeg: -60,
+    });
+    useAppStore.getState().setMotionTab('fk');
+    expect(useAppStore.getState().pickPlaceLimitPreview).toBeNull();
+
+    // Auto-clears on resetPickPlaceJointAngleLimits
+    useAppStore.getState().setMotionTab('path');
+    useAppStore.getState().setPickPlaceLimitPreview({
+      jointId: 'J4',
+      bound: 'max',
+      angleDeg: 30,
+    });
+    useAppStore.getState().resetPickPlaceJointAngleLimits();
+    expect(useAppStore.getState().pickPlaceLimitPreview).toBeNull();
+  });
+
+  it('saves, adds unlimited slots, overwrites, loads, renames, and deletes angle limit slots', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+    useAppStore.setState({ pickPlaceAngleLimitSlots: [], activeAngleLimitSlotId: null });
+
+    // First Save creates Slot 1
+    useAppStore.getState().setPickPlaceJointAngleLimit('J1', { minDeg: -120, maxDeg: 120 });
+    useAppStore.getState().setPickPlaceJointAngleLimit('J2', { minDeg: -150, maxDeg: 15 });
+    const s1 = useAppStore.getState().saveCurrentAngleLimitsToSlot();
+    expect(s1.name).toBe('Slot 1');
+    expect(useAppStore.getState().activeAngleLimitSlotId).toBe(s1.id);
+    expect(useAppStore.getState().pickPlaceAngleLimitSlots).toHaveLength(1);
+
+    // Add Slot 2 with different J4 limits
+    useAppStore.getState().setPickPlaceJointAngleLimit('J4', { minDeg: -60, maxDeg: 60 });
+    const s2 = useAppStore.getState().addAngleLimitSlot();
+    expect(s2.name).toBe('Slot 2');
+    expect(useAppStore.getState().pickPlaceAngleLimitSlots).toHaveLength(2);
+    expect(useAppStore.getState().activeAngleLimitSlotId).toBe(s2.id);
+
+    // Add Slot 3 & Slot 4 (unlimited)
+    const s3 = useAppStore.getState().addAngleLimitSlot();
+    const s4 = useAppStore.getState().addAngleLimitSlot('Custom Zone');
+    expect(useAppStore.getState().pickPlaceAngleLimitSlots).toHaveLength(4);
+    expect(s3.name).toBe('Slot 3');
+    expect(s4.name).toBe('Custom Zone');
+
+    // Loading Slot 1 restores J4 to disabled (Free) while preserving J1/J2
+    useAppStore.getState().loadAngleLimitSlot(s1.id);
+    expect(useAppStore.getState().activeAngleLimitSlotId).toBe(s1.id);
+    expect(useAppStore.getState().pickPlaceJointAngleLimits.J1).toEqual({
+      enabled: true,
+      minDeg: -120,
+      maxDeg: 120,
+    });
+    expect(useAppStore.getState().pickPlaceJointAngleLimits.J4.enabled).toBe(false);
+
+    // Save overwrites active Slot 1
+    useAppStore.getState().setPickPlaceJointAngleLimit('J3', { minDeg: -100, maxDeg: 10 });
+    useAppStore.getState().saveCurrentAngleLimitsToSlot();
+    const s1Updated = useAppStore
+      .getState()
+      .pickPlaceAngleLimitSlots.find((sl) => sl.id === s1.id)!;
+    expect(s1Updated.limits.J3).toEqual({ enabled: true, minDeg: -100, maxDeg: 10 });
+
+    // Rename Slot 2
+    useAppStore.getState().renameAngleLimitSlot(s2.id, 'Wrist Safe');
+    expect(
+      useAppStore.getState().pickPlaceAngleLimitSlots.find((sl) => sl.id === s2.id)!.name,
+    ).toBe('Wrist Safe');
+
+    // Delete active Slot 1 clears activeAngleLimitSlotId
+    useAppStore.getState().deleteAngleLimitSlot(s1.id);
+    expect(useAppStore.getState().activeAngleLimitSlotId).toBeNull();
+    expect(useAppStore.getState().pickPlaceAngleLimitSlots).toHaveLength(3);
+
+    // Clean up remaining test slots
+    useAppStore.getState().deleteAngleLimitSlot(s2.id);
+    useAppStore.getState().deleteAngleLimitSlot(s3.id);
+    useAppStore.getState().deleteAngleLimitSlot(s4.id);
+    expect(useAppStore.getState().pickPlaceAngleLimitSlots).toHaveLength(0);
+  });
+
+  it('supports TCP (IK) moving inside Path Planning and always remembers last arm position', () => {
+    const manifest = validateManifest(JSON.parse(fs.readFileSync(revCManifestPath, 'utf8')));
+    const built = buildPlacementsFromManifest(manifest);
+    useAppStore
+      .getState()
+      .setCadLoaded(manifest, built.placements, built.rootIds, built.childrenByParent);
+    useAppStore.getState().applyDefaultRevAJointsIfUnconfigured();
+    useAppStore.getState().initDefaultIkEndEffector();
+    useAppStore.getState().setMotionTab('path');
+
+    const getLiveTcp = () => {
+      const s = useAppStore.getState();
+      const fk = computeForwardKinematics(s.components, s.joints, s.transmissions);
+      return computeEndEffectorWorldPose(
+        s.components,
+        fk.effectiveLocalTransforms,
+        s.ikEndEffector,
+      )!.position;
+    };
+
+    // 1. TCP gizmo stays on 'path' tab, syncs target to live TCP, moves no joints, and is mutually exclusive
+    const homeJ1 = useAppStore.getState().joints.J1.motorAngleRad;
+    useAppStore.getState().setPickPlaceGizmoTarget('tcp');
+    expect(useAppStore.getState().motionTab).toBe('path');
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('tcp');
+    expect(useAppStore.getState().ikEnabled).toBe(false);
+    expect(useAppStore.getState().joints.J1.motorAngleRad).toBe(homeJ1);
+    const liveTcpBefore = getLiveTcp();
+    expect(useAppStore.getState().ikTargetWorld![0]).toBeCloseTo(liveTcpBefore[0], 5);
+    expect(useAppStore.getState().ikTargetWorld![1]).toBeCloseTo(liveTcpBefore[1], 5);
+    expect(useAppStore.getState().ikTargetWorld![2]).toBeCloseTo(liveTcpBefore[2], 5);
+
+    useAppStore.getState().setPickPlaceGizmoTarget('pick');
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('pick');
+    useAppStore.getState().setPickPlaceGizmoTarget('tcp');
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('tcp');
+    useAppStore.getState().setIkEnabled(true);
+    expect(useAppStore.getState().pickPlaceGizmoTarget).toBe('none');
+    useAppStore.getState().setMotionTab('path');
+
+    // 2. Move arm via IK & FK -> marks plan dirty and Play starts from the moved pose (not Home)
+    const initialPlan = useAppStore.getState().generatePickPlacePath()!;
+    expect(initialPlan.valid).toBe(true);
+    expect(useAppStore.getState().pickPlaceDirty).toBe(false);
+
+    const movedRes = useAppStore.getState().solveIkToTarget([0.15, -0.2, 0.2], { animate: false });
+    expect(movedRes?.status).toBe('reached');
+    expect(useAppStore.getState().pickPlaceDirty).toBe(true);
+    const movedMotors = {
+      J1: useAppStore.getState().joints.J1.motorAngleRad,
+      J2: useAppStore.getState().joints.J2.motorAngleRad,
+      J3: useAppStore.getState().joints.J3.motorAngleRad,
+      J4: useAppStore.getState().joints.J4.motorAngleRad,
+    };
+    expect(Math.abs(movedMotors.J1)).toBeGreaterThan(0.1);
+
+    useAppStore.getState().playPickPlacePath();
+    const movedPlan = useAppStore.getState().pickPlacePlan!;
+    expect(movedPlan.valid).toBe(true);
+    expect(movedPlan.startMotorAnglesRad.J1).toBeCloseTo(movedMotors.J1, 5);
+    expect(movedPlan.startMotorAnglesRad.J2).toBeCloseTo(movedMotors.J2, 5);
+    expect(movedPlan.startMotorAnglesRad.J3).toBeCloseTo(movedMotors.J3, 5);
+    expect(movedPlan.startMotorAnglesRad.J4).toBeCloseTo(movedMotors.J4, 5);
+
+    // FK move also marks dirty
+    useAppStore.getState().pausePickPlacePath();
+    useAppStore.getState().setJointOutputAngleRad('J1', 0.25);
+    expect(useAppStore.getState().pickPlaceDirty).toBe(true);
+
+    // 3. Finishing a cycle and pressing Play again starts from Place Retreat (not Home)
+    useAppStore.getState().generatePickPlacePath();
+    useAppStore.getState().playPickPlacePath();
+    for (let i = 0; i < 600 && useAppStore.getState().pickPlacePlaying; i++) {
+      useAppStore.getState().stepPickPlacePlayback(0.05);
+    }
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    const endMotors = {
+      J1: useAppStore.getState().joints.J1.motorAngleRad,
+      J2: useAppStore.getState().joints.J2.motorAngleRad,
+      J3: useAppStore.getState().joints.J3.motorAngleRad,
+      J4: useAppStore.getState().joints.J4.motorAngleRad,
+    };
+    useAppStore.getState().playPickPlacePath();
+    const replayPlan = useAppStore.getState().pickPlacePlan!;
+    expect(replayPlan.valid).toBe(true);
+    expect(replayPlan.startMotorAnglesRad.J1).toBeCloseTo(endMotors.J1, 5);
+    expect(replayPlan.startMotorAnglesRad.J2).toBeCloseTo(endMotors.J2, 5);
+    expect(replayPlan.startMotorAnglesRad.J3).toBeCloseTo(endMotors.J3, 5);
+    expect(replayPlan.startMotorAnglesRad.J4).toBeCloseTo(endMotors.J4, 5);
+
+    // 4. Looping on an open cycle (moved pose -> Place Retreat) replans Cycle 2 from Place Retreat without jumping back to Cycle 1 start
+    useAppStore.getState().setPickPlaceOptions({ loop: true });
+    useAppStore.getState().solveIkToTarget([0.15, -0.2, 0.2], { animate: false });
+    const openPlan = useAppStore.getState().generatePickPlacePath()!;
+    expect(openPlan.valid).toBe(true);
+    const openStartJ1 = openPlan.startMotorAnglesRad.J1!;
+    useAppStore.getState().scrubPickPlacePath(openPlan.totalDurationSec - 0.01);
+    const beforeLoopMotors = {
+      J1: useAppStore.getState().joints.J1.motorAngleRad,
+      J2: useAppStore.getState().joints.J2.motorAngleRad,
+      J3: useAppStore.getState().joints.J3.motorAngleRad,
+      J4: useAppStore.getState().joints.J4.motorAngleRad,
+    };
+    useAppStore.setState({ pickPlacePlaying: true });
+    useAppStore.getState().stepPickPlacePlayback(0.03);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(true);
+    const cycle2Plan = useAppStore.getState().pickPlacePlan!;
+    expect(cycle2Plan.valid).toBe(true);
+    expect(cycle2Plan.startMotorAnglesRad.J1).not.toBeCloseTo(openStartJ1, 1);
+    expect(cycle2Plan.startMotorAnglesRad.J1).toBeCloseTo(beforeLoopMotors.J1, 2);
+    expect(
+      Math.abs(useAppStore.getState().joints.J1.motorAngleRad - beforeLoopMotors.J1) / 11,
+    ).toBeLessThan(0.08);
+
+    // 5. stopPickPlacePath(false) holds the exact current pose and marks dirty
+    const stoppedMotors = {
+      J1: useAppStore.getState().joints.J1.motorAngleRad,
+      J2: useAppStore.getState().joints.J2.motorAngleRad,
+    };
+    useAppStore.getState().stopPickPlacePath(false);
+    expect(useAppStore.getState().pickPlacePlaying).toBe(false);
+    expect(useAppStore.getState().pickPlaceTimeSec).toBe(0);
+    expect(useAppStore.getState().pickPlaceDirty).toBe(true);
+    expect(useAppStore.getState().joints.J1.motorAngleRad).toBe(stoppedMotors.J1);
+    expect(useAppStore.getState().joints.J2.motorAngleRad).toBe(stoppedMotors.J2);
   });
 });

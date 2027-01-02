@@ -65,6 +65,41 @@ function unwrapNear(angle: number, reference: number): number {
   return reference + Math.atan2(Math.sin(angle - reference), Math.cos(angle - reference));
 }
 
+function resolveAngleForJoint(rawAngle: number, curAngle: number, joint: JointDef): number {
+  if (joint.limits == null) return unwrapNear(rawAngle, curAngle);
+  const base = wrapToPi(rawAngle);
+  const { min, max } = joint.limits;
+  const twoPi = 2 * Math.PI;
+  const kMin = Math.floor((min - base) / twoPi) - 1;
+  const kMax = Math.ceil((max - base) / twoPi) + 1;
+
+  let bestInRange: number | null = null;
+  let bestInRangeDist = Infinity;
+  let bestOut = base;
+  let bestOutGap = Infinity;
+  let bestOutDist = Infinity;
+
+  for (let k = kMin; k <= kMax; k++) {
+    const cand = base + k * twoPi;
+    const distToCur = Math.abs(cand - curAngle);
+    if (cand >= min - 1e-6 && cand <= max + 1e-6) {
+      if (distToCur < bestInRangeDist) {
+        bestInRange = cand;
+        bestInRangeDist = distToCur;
+      }
+    } else {
+      const gap = Math.max(0, min - cand, cand - max);
+      if (gap < bestOutGap - 1e-9 || (Math.abs(gap - bestOutGap) <= 1e-9 && distToCur < bestOutDist)) {
+        bestOut = cand;
+        bestOutGap = gap;
+        bestOutDist = distToCur;
+      }
+    }
+  }
+
+  return bestInRange !== null ? bestInRange : bestOut;
+}
+
 function clampAngle(angle: number, joint: JointDef): number {
   if (joint.limits == null) return angle;
   return Math.max(joint.limits.min, Math.min(joint.limits.max, angle));
@@ -369,8 +404,8 @@ export function solveAnalytical2DofIk(params: Analytical2DofParams): IkSolveResu
   };
 
   const evaluatePair = (rawT1: number, rawT2: number, enforceClamp: boolean): RawCandidate => {
-    const unwrapped1 = j1.limits == null ? unwrapNear(rawT1, curT1) : rawT1;
-    const unwrapped2 = j2.limits == null ? unwrapNear(rawT2, curT2) : rawT2;
+    const unwrapped1 = resolveAngleForJoint(rawT1, curT1, j1);
+    const unwrapped2 = resolveAngleForJoint(rawT2, curT2, j2);
 
     const rawWithinLimits = isWithinLimits(unwrapped1, j1) && isWithinLimits(unwrapped2, j2);
     const t1 = enforceClamp ? clampAngle(unwrapped1, j1) : unwrapped1;

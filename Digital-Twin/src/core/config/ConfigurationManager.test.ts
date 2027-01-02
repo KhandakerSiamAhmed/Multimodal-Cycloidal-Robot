@@ -7,8 +7,12 @@ import { createInitialState } from '../../state/useAppStore';
 import {
   applyConfigurationToManifest,
   checkConfigCompatibility,
+  clearPickPlaceSession,
   createConfiguration,
+  loadPickPlaceSession,
   parseConfiguration,
+  PICK_PLACE_SESSION_KEY,
+  savePickPlaceSession,
   serializeConfiguration,
 } from './ConfigurationManager';
 
@@ -141,5 +145,93 @@ describe('ConfigurationManager', () => {
     expect(applied.placements['current_assembly/base_assembly/coupler']).toBeDefined();
     expect(applied.relationships.valid_rel).toBeDefined();
     expect(applied.relationships.broken_rel).toBeUndefined();
+  });
+
+  it('round-trips and safely validates Pick & Place session state in localStorage', () => {
+    const storeMap = new Map<string, string>();
+    const mockStorage = {
+      getItem: (k: string) => storeMap.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        storeMap.set(k, v);
+      },
+      removeItem: (k: string) => {
+        storeMap.delete(k);
+      },
+    };
+    const origWindow = (globalThis as Record<string, unknown>).window;
+    Object.defineProperty(globalThis, 'window', {
+      value: { localStorage: mockStorage },
+      configurable: true,
+      writable: true,
+    });
+
+    try {
+      expect(loadPickPlaceSession()).toBeNull();
+      savePickPlaceSession({
+        pickPointWorld: [0.15, -0.22, 0.09],
+        placePointWorld: [-0.12, -0.19, 0.11],
+        liftHeightM: 0.1,
+        dwellSec: 0.5,
+        speedScale: 1.5,
+        returnToApproach: false,
+        loop: true,
+        profileType: 'trapezoidal',
+        motorMaxRpmLimits: { J1: 120, J2: 180, J3: 160, J4: 45 },
+      });
+      const loaded = loadPickPlaceSession();
+      expect(loaded).toEqual({
+        pickPointWorld: [0.15, -0.22, 0.09],
+        placePointWorld: [-0.12, -0.19, 0.11],
+        liftHeightM: 0.1,
+        dwellSec: 0.5,
+        speedScale: 1.5,
+        returnToApproach: false,
+        loop: true,
+        profileType: 'trapezoidal',
+        motorMaxRpmLimits: { J1: 120, J2: 180, J3: 160, J4: 45 },
+      });
+
+      // Corrupt JSON returns null safely
+      storeMap.set(PICK_PLACE_SESSION_KEY, '{corrupt');
+      expect(loadPickPlaceSession()).toBeNull();
+
+      // Invalid fields return null safely
+      storeMap.set(PICK_PLACE_SESSION_KEY, JSON.stringify({ pickPointWorld: [1, 2] }));
+      expect(loadPickPlaceSession()).toBeNull();
+
+      // Out-of-range valid fields clamp safely
+      storeMap.set(
+        PICK_PLACE_SESSION_KEY,
+        JSON.stringify({
+          pickPointWorld: [0.1, -0.1, 0.1],
+          placePointWorld: [-0.1, -0.1, 0.1],
+          liftHeightM: 9.9,
+          dwellSec: -1,
+          speedScale: 10,
+          returnToApproach: true,
+          loop: false,
+          profileType: 'scurve',
+          motorMaxRpmLimits: { J1: 1, J2: 9999, J3: 150, J4: 60 },
+        }),
+      );
+      const clamped = loadPickPlaceSession()!;
+      expect(clamped.liftHeightM).toBe(0.25);
+      expect(clamped.dwellSec).toBe(0);
+      expect(clamped.speedScale).toBe(2.5);
+      expect(clamped.motorMaxRpmLimits).toEqual({ J1: 5, J2: 600, J3: 150, J4: 60 });
+
+      clearPickPlaceSession();
+      expect(loadPickPlaceSession()).toBeNull();
+    } finally {
+      if (origWindow === undefined) {
+        delete (globalThis as Record<string, unknown>).window;
+      } else {
+        Object.defineProperty(globalThis, 'window', {
+          value: origWindow,
+          configurable: true,
+          writable: true,
+        });
+      }
+    }
   });
 });

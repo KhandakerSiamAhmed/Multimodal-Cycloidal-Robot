@@ -1025,6 +1025,13 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
       });
     }
 
+    if (destRes.status === 'limit_clamped' && candidateList.length === 0) {
+      failureStatus = 'limit_clamped';
+      failureClamped = destRes.clampedJointIds;
+      failureBranches = destRes.branches;
+      failureWarning = `Held position — target exceeds joint angle limits (${destRes.clampedJointIds.join(', ')}).`;
+    }
+
     // Filter to non-singular (or singularity-escaping) destinations
     const validDestinations = candidateList.filter((cand) => {
       if (enforceSafePosture && useAnalytical4 && cand.branchKey && !cand.branchKey.startsWith('back:')) {
@@ -1048,6 +1055,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
       enforceSafePosture && useAnalytical4
         ? extractJ4OrientationFrame(placements, joints, transmissions, model)
         : null;
+    let limitBlockedJoint: JointId | null = null;
     for (const cand of validDestinations) {
       const jointDeltaMap: Partial<Record<JointId, number>> = {};
       let maxDelta = 0;
@@ -1055,7 +1063,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
         const joint = joints[jid];
         let d = jointDelta(cand.outAngles[jid] ?? 0, startOut[jid] ?? 0, joint);
         // When entering safe posture over the top, never swing J2 through the downward hemisphere
-        if (enforceSafePosture && useAnalytical4 && jid === 'J2' && joint.limits == null && orientFrame) {
+        if (enforceSafePosture && useAnalytical4 && jid === 'J2' && orientFrame) {
           const qStart = startOut.J2 ?? 0;
           const qMid = wrapPi(qStart + 0.5 * d);
           const dipsDown =
@@ -1063,7 +1071,10 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
               ? qMid > (20 * Math.PI) / 180 && qMid < (160 * Math.PI) / 180
               : qMid < (-20 * Math.PI) / 180 && qMid > (-160 * Math.PI) / 180;
           if (dipsDown) {
-            d = d > 0 ? d - 2 * Math.PI : d + 2 * Math.PI;
+            const altD = d > 0 ? d - 2 * Math.PI : d + 2 * Math.PI;
+            if (isWithinJointLimits(qStart + altD, joint)) {
+              d = altD;
+            }
           }
         }
         jointDeltaMap[jid] = d;
@@ -1094,6 +1105,7 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
           const d = jointDeltaMap[jid] ?? 0;
           const qInterp = qStart + d * s;
           if (!isWithinJointLimits(qInterp, joint)) {
+            limitBlockedJoint = jid;
             arcOk = false;
             break;
           }
@@ -1123,6 +1135,11 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
             candSide,
           );
           if (lockSol) {
+            if (lockSol.clampedToLimit !== null) {
+              limitBlockedJoint = 'J4';
+              arcOk = false;
+              break;
+            }
             stepMotors.J4 = lockSol.motorAngleRad;
             prevLockedJ4Motor = lockSol.motorAngleRad;
             stepJoints = buildJointsWithMotors(stepJoints, { J4: lockSol.motorAngleRad });
@@ -1195,6 +1212,11 @@ export function planSmoothIkMotion(params: SmoothIkPlanParams): SmoothIkPlan {
         };
       }
     }
+      if (limitBlockedJoint && failureStatus !== 'limit_clamped') {
+        failureStatus = 'limit_clamped';
+        failureClamped = [limitBlockedJoint];
+        failureWarning = `Held position — path exceeds ${limitBlockedJoint} angle limit.`;
+      }
   }
 
   // ---------------- Phase C: Block motion & emit warning ----------------

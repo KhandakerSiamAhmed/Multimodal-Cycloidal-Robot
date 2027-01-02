@@ -4,12 +4,14 @@ import {
   createConfiguration,
   loadAutosave,
   saveAutosave,
+  savePickPlaceSession,
 } from '../core/config/ConfigurationManager';
 import {
   computeEndEffectorWorldPose,
   computeForwardKinematics,
   JOINT_ORDER,
 } from '../core/kinematics/KinematicsEngine';
+import { applyJointAngleLimitPreview } from '../core/trajectory/PickPlacePlanner';
 import { registerSceneManager } from '../scene/sceneBridge';
 import { SceneManager } from '../scene/SceneManager';
 import { useAppStore } from '../state/useAppStore';
@@ -52,6 +54,7 @@ export function Viewport3D() {
   const pickPlacePlan = useAppStore((s) => s.pickPlacePlan);
   const pickPlacePlaying = useAppStore((s) => s.pickPlacePlaying);
   const pickPlaceTimeSec = useAppStore((s) => s.pickPlaceTimeSec);
+  const pickPlaceLimitPreview = useAppStore((s) => s.pickPlaceLimitPreview);
   const cadStatus = useAppStore((s) => s.cadStatus);
   const cadError = useAppStore((s) => s.cadError);
   const activeAssetUrl = useAppStore((s) => s.activeAssetUrl);
@@ -91,8 +94,9 @@ export function Viewport3D() {
     manager.setIkCallbacks({
       onTargetDrag: (worldPos) => {
         const s = useAppStore.getState();
+        const solveLive = s.motionTab === 'path' ? true : s.ikLiveSolve;
         s.setIkTargetWorld(worldPos, {
-          solve: s.ikLiveSolve,
+          solve: solveLive,
           multiStart: false,
           snapToAchieved: false,
           isLiveDrag: true,
@@ -101,13 +105,19 @@ export function Viewport3D() {
       },
       onTargetCommit: (worldPos) => {
         const s = useAppStore.getState();
+        const solveLive = s.motionTab === 'path' ? true : s.ikLiveSolve;
+        const needsSmoothArc = Boolean(s.ikLastResult?.blocked);
         s.setIkTargetWorld(worldPos, {
-          solve: s.ikLiveSolve,
+          solve: solveLive,
           multiStart: false,
           snapToAchieved: true,
-          isLiveDrag: true,
-          animate: false,
+          isLiveDrag: !needsSmoothArc,
+          animate: needsSmoothArc,
         });
+        const after = useAppStore.getState();
+        if (after.motionTab === 'path' && after.pickPlacePlan !== null && after.ikTrajectory === null) {
+          after.generatePickPlacePath();
+        }
       },
     });
     manager.setPickPlaceCallbacks({
@@ -242,23 +252,16 @@ export function Viewport3D() {
     };
   }, [activeAssetUrl, reloadNonce, selectComponent, setCadError, setCadLoaded, setCadLoading]);
 
-  // Debounced autosave to localStorage whenever working state changes
+  // Debounced autosave + Pick & Place session persistence (flushed on unload)
   useEffect(() => {
     let timer: number | null = null;
-    const unsub = useAppStore.subscribe((state, prev) => {
-      if (state.cadStatus !== 'loaded' || !state.manifest) return;
-      if (
-        state.components === prev.components &&
-        state.relationships === prev.relationships &&
-        state.joints === prev.joints &&
-        state.transmissions === prev.transmissions
-      ) {
-        return;
+    const flushPersistence = () => {
+      if (timer !== null) {
+        window.clearTimeout(timer);
+        timer = null;
       }
-      if (timer !== null) window.clearTimeout(timer);
-      timer = window.setTimeout(() => {
-        const latest = useAppStore.getState();
-        if (latest.cadStatus !== 'loaded' || !latest.manifest) return;
+      const latest = useAppStore.getState();
+      if (latest.cadStatus === 'loaded' && latest.manifest) {
         const cfg = createConfiguration({
           id: latest.activeConfigId ?? 'autosave',
           name: latest.activeConfigName,
@@ -269,10 +272,50 @@ export function Viewport3D() {
           transmissions: latest.transmissions,
         });
         saveAutosave(cfg);
-      }, 300);
+      }
+      savePickPlaceSession({
+        pickPointWorld: latest.pickPointWorld,
+        placePointWorld: latest.placePointWorld,
+        liftHeightM: latest.pickPlaceLiftHeightM,
+        dwellSec: latest.pickPlaceDwellSec,
+        speedScale: latest.pickPlaceSpeedScale,
+        returnToApproach: latest.pickPlaceReturnToApproach,
+        loop: latest.pickPlaceLoop,
+        profileType: latest.pickPlaceProfileType,
+        motorMaxRpmLimits: latest.motorMaxRpmLimits,
+      });
+    };
+
+    const unsub = useAppStore.subscribe((state, prev) => {
+      if (state.cadStatus !== 'loaded' || !state.manifest) return;
+      const configChanged =
+        state.components !== prev.components ||
+        state.relationships !== prev.relationships ||
+        state.joints !== prev.joints ||
+        state.transmissions !== prev.transmissions;
+      const sessionChanged =
+        state.pickPointWorld !== prev.pickPointWorld ||
+        state.placePointWorld !== prev.placePointWorld ||
+        state.pickPlaceLiftHeightM !== prev.pickPlaceLiftHeightM ||
+        state.pickPlaceDwellSec !== prev.pickPlaceDwellSec ||
+        state.pickPlaceSpeedScale !== prev.pickPlaceSpeedScale ||
+        state.pickPlaceReturnToApproach !== prev.pickPlaceReturnToApproach ||
+        state.pickPlaceLoop !== prev.pickPlaceLoop ||
+        state.pickPlaceProfileType !== prev.pickPlaceProfileType ||
+        state.motorMaxRpmLimits !== prev.motorMaxRpmLimits;
+      if (!configChanged && !sessionChanged) {
+        return;
+      }
+      if (timer !== null) window.clearTimeout(timer);
+      timer = window.setTimeout(flushPersistence, 300);
     });
 
+    window.addEventListener('beforeunload', flushPersistence);
+    window.addEventListener('pagehide', flushPersistence);
+
     return () => {
+      window.removeEventListener('beforeunload', flushPersistence);
+      window.removeEventListener('pagehide', flushPersistence);
       unsub();
       if (timer !== null) window.clearTimeout(timer);
     };
@@ -302,10 +345,16 @@ export function Viewport3D() {
     managerRef.current?.applyViewPreset(viewRequest.preset);
   }, [viewRequest]);
 
+  // Apply temporary live angle preview during Pick & Place limit editing without mutating store.joints
+  const renderJoints = useMemo(
+    () => applyJointAngleLimitPreview(joints, transmissions, pickPlaceLimitPreview),
+    [joints, transmissions, pickPlaceLimitPreview],
+  );
+
   // Compute Layer 4 forward kinematics without mutating Layer 2 placements
   const fk = useMemo(
-    () => computeForwardKinematics(components, joints, transmissions),
-    [components, joints, transmissions],
+    () => computeForwardKinematics(components, renderJoints, transmissions),
+    [components, renderJoints, transmissions],
   );
 
   // Compute live End-Effector TCP pose in world frame
@@ -367,17 +416,28 @@ export function Viewport3D() {
     managerRef.current?.setJointAxes(fk.jointWorldAxes, showJointAxes);
   }, [cadStatus, components, fk, showJointAxes]);
 
+  const pathTcpGizmoActive = motionTab === 'path' && pickPlaceGizmoTarget === 'tcp';
+
   useEffect(() => {
     if (cadStatus !== 'loaded') return;
     managerRef.current?.setIkVisuals({
-      visible: ikEnabled || motionTab === 'ik',
-      gizmoActive: ikEnabled,
+      visible: ikEnabled || motionTab === 'ik' || motionTab === 'path',
+      gizmoActive: ikEnabled || pathTcpGizmoActive,
       tcpWorld: tcpPose?.position ?? null,
-      targetWorld: ikTargetWorld,
+      targetWorld: ikEnabled || motionTab === 'ik' || pathTcpGizmoActive ? ikTargetWorld : null,
       reachable: ikLastResult?.reachable ?? null,
       blocked: Boolean(ikLastResult?.blocked),
     });
-  }, [cadStatus, ikEnabled, motionTab, tcpPose, ikTargetWorld, ikLastResult]);
+  }, [
+    cadStatus,
+    ikEnabled,
+    motionTab,
+    pathTcpGizmoActive,
+    pickPlaceGizmoTarget,
+    tcpPose,
+    ikTargetWorld,
+    ikLastResult,
+  ]);
 
   useEffect(() => {
     if (cadStatus !== 'loaded') return;
@@ -424,18 +484,21 @@ export function Viewport3D() {
     pickPlaceGizmoTarget,
   ]);
 
-  const modeCue =
-    pickPlaceGizmoTarget === 'pick'
-      ? 'Pick Point'
-      : pickPlaceGizmoTarget === 'place'
-        ? 'Place Point'
-        : ikEnabled
-          ? 'IK Target'
-          : transformMode === 'translate'
-            ? `Move · ${transformSpace === 'world' ? 'World' : 'Local'}`
-            : transformMode === 'rotate'
-              ? `Rotate · ${transformSpace === 'world' ? 'World' : 'Local'}`
-              : null;
+  const modeCue = pickPlaceLimitPreview
+    ? `Preview · ${pickPlaceLimitPreview.jointId} ${pickPlaceLimitPreview.bound === 'min' ? 'Min' : 'Max'} ${Math.round(pickPlaceLimitPreview.angleDeg)}°`
+    : pickPlaceGizmoTarget === 'tcp'
+      ? 'Move TCP (IK)'
+      : pickPlaceGizmoTarget === 'pick'
+        ? 'Pick Point'
+        : pickPlaceGizmoTarget === 'place'
+          ? 'Place Point'
+          : ikEnabled
+            ? 'IK Target'
+            : transformMode === 'translate'
+              ? `Move · ${transformSpace === 'world' ? 'World' : 'Local'}`
+              : transformMode === 'rotate'
+                ? `Rotate · ${transformSpace === 'world' ? 'World' : 'Local'}`
+                : null;
 
   return (
     <main className="viewport">

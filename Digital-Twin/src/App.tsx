@@ -84,6 +84,7 @@ export function App() {
     });
 
     remoteControllerBridge.start();
+    void useAppStore.getState().hydrateAngleLimitSlotsFromDisk();
 
     return () => {
       window.removeEventListener('keydown', onKeyDown);

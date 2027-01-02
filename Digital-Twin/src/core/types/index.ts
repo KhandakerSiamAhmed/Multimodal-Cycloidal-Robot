@@ -264,7 +264,7 @@ export type PickPlacePhase =
   | 'place_dwell'
   | 'retreat_place';
 
-export type PickPlaceGizmoTarget = 'none' | 'pick' | 'place';
+export type PickPlaceGizmoTarget = 'none' | 'pick' | 'place' | 'tcp';
 
 export type MotionProfileType = 'scurve' | 'trapezoidal';
 
@@ -274,6 +274,36 @@ export interface MotorRpmStats {
   minRpm: number; // minimum signed motor RPM across trajectory/session
   maxRpm: number; // maximum signed motor RPM across trajectory/session
   peakAbsRpm: number; // maximum |RPM|
+}
+
+export interface PathJointAngleLimit {
+  enabled: boolean;
+  minDeg: number; // lower output angle limit in degrees
+  maxDeg: number; // upper output angle limit in degrees
+}
+
+export interface JointAngleStats {
+  minDeg: number;
+  maxDeg: number;
+}
+
+export interface JointAngleLimitPreview {
+  jointId: JointId;
+  bound: 'min' | 'max';
+  angleDeg: number;
+}
+
+export interface JointAngleLimitSlot {
+  id: string;
+  name: string;
+  updatedAt: string;
+  limits: Record<JointId, PathJointAngleLimit>;
+}
+
+export interface JointAngleLimitSlotsFile {
+  schemaVersion: 1;
+  updatedAt: string;
+  slots: JointAngleLimitSlot[];
 }
 
 export interface PickPlaceMotionLimits {
@@ -325,6 +355,7 @@ export interface PickPlacePlan {
   peakOutputAccelRadPerSec2: number;
   peakOutputJerkRadPerSec3: number;
   motorRpmStats: Record<JointId, MotorRpmStats>;
+  jointAngleStats: Record<JointId, JointAngleStats>;
   tcpPathSamples: PickPlaceTcpSample[];
   minSigmaMPerRad: number;
 }

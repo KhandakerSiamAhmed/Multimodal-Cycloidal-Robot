@@ -1,9 +1,44 @@
-import { useEffect, useMemo, useState } from 'react';
-import { JOINT_ORDER } from '../core/kinematics/KinematicsEngine';
-import { evaluatePickPlacePlan } from '../core/trajectory/PickPlacePlanner';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  buildSlotDownloadFilename,
+  formatSlotLimitsSummary,
+  serializeAngleLimitSlot,
+} from '../core/config/AngleLimitSlotsManager';
+import {
+  computeEndEffectorWorldPose,
+  computeForwardKinematics,
+  JOINT_ORDER,
+} from '../core/kinematics/KinematicsEngine';
+import {
+  evaluatePickPlacePlan,
+  PATH_JOINT_ANGLE_SLIDER_MAX_DEG,
+  PATH_JOINT_ANGLE_SLIDER_MIN_DEG,
+} from '../core/trajectory/PickPlacePlanner';
 import { useAppStore } from '../state/useAppStore';
-import type { MotionProfileType, Vec3 } from '../core/types';
-import { IconPlay, IconStop, IconSwap } from './Icons';
+import type { JointAngleLimitSlot, JointId, MotionProfileType, Vec3 } from '../core/types';
+import {
+  IconDownload,
+  IconPlay,
+  IconPlus,
+  IconSave,
+  IconStop,
+  IconSwap,
+  IconTrash,
+} from './Icons';
+
+function downloadAngleLimitSlot(slot: JointAngleLimitSlot): string {
+  const filename = buildSlotDownloadFilename(slot);
+  const blob = new Blob([serializeAngleLimitSlot(slot)], { type: 'application/json' });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+  URL.revokeObjectURL(url);
+  return filename;
+}
 
 function fmtRpm(rpm: number): string {
   return (Math.abs(rpm) < 0.05 ? 0 : rpm).toFixed(1);
@@ -156,10 +191,112 @@ function RpmLimitInput({ jointId, limitRpm, disabled = false, onCommit }: RpmLim
   );
 }
 
+interface AngleLimitInputProps {
+  jointId: string;
+  bound: 'Min' | 'Max';
+  valueDeg: number;
+  disabled?: boolean;
+  minAllowedDeg?: number;
+  maxAllowedDeg?: number;
+  onPreviewStart?: () => void;
+  onPreviewChange?: (deg: number) => void;
+  onPreviewEnd?: () => void;
+  onCommit: (nextDeg: number) => void;
+}
+
+function AngleLimitInput({
+  jointId,
+  bound,
+  valueDeg,
+  disabled = false,
+  minAllowedDeg = PATH_JOINT_ANGLE_SLIDER_MIN_DEG,
+  maxAllowedDeg = PATH_JOINT_ANGLE_SLIDER_MAX_DEG,
+  onPreviewStart,
+  onPreviewChange,
+  onPreviewEnd,
+  onCommit,
+}: AngleLimitInputProps) {
+  const [draft, setDraft] = useState(Math.round(valueDeg).toString());
+  const [editing, setEditing] = useState(false);
+
+  useEffect(() => {
+    if (!editing) {
+      setDraft(Math.round(valueDeg).toString());
+    }
+  }, [valueDeg, editing]);
+
+  const clampDeg = (v: number) =>
+    Math.max(minAllowedDeg, Math.min(maxAllowedDeg, Math.round(v)));
+
+  const commit = (raw: string) => {
+    const parsed = Number(raw);
+    if (!Number.isFinite(parsed)) {
+      setDraft(Math.round(valueDeg).toString());
+      return;
+    }
+    const clamped = clampDeg(parsed);
+    setDraft(clamped.toString());
+    onCommit(clamped);
+  };
+
+  return (
+    <div className="compact-num-wrap pp-limit-num-wrap">
+      <input
+        type="number"
+        className="compact-num-input pp-limit-num-input"
+        min={minAllowedDeg}
+        max={maxAllowedDeg}
+        step={1}
+        disabled={disabled}
+        aria-label={`${jointId} ${bound.toLowerCase()} angle limit degrees`}
+        value={draft}
+        onFocus={() => {
+          setEditing(true);
+          onPreviewStart?.();
+        }}
+        onChange={(e) => {
+          const val = e.target.value;
+          setDraft(val);
+          if (val.trim() !== '') {
+            const parsed = Number(val);
+            if (Number.isFinite(parsed)) {
+              onPreviewChange?.(clampDeg(parsed));
+            }
+          }
+        }}
+        onBlur={() => {
+          setEditing(false);
+          commit(draft);
+          onPreviewEnd?.();
+        }}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') {
+            setEditing(false);
+            commit(draft);
+            (e.target as HTMLInputElement).blur();
+          } else if (e.key === 'Escape') {
+            setEditing(false);
+            setDraft(Math.round(valueDeg).toString());
+            (e.target as HTMLInputElement).blur();
+          }
+        }}
+      />
+      <span className="compact-unit">°</span>
+    </div>
+  );
+}
+
 const SPEED_PRESETS = [0.5, 1, 1.5, 2] as const;
 
 export function PickPlaceView() {
   const cadStatus = useAppStore((s) => s.cadStatus);
+  const components = useAppStore((s) => s.components);
+  const joints = useAppStore((s) => s.joints);
+  const transmissions = useAppStore((s) => s.transmissions);
+  const ikEndEffector = useAppStore((s) => s.ikEndEffector);
+  const ikTargetWorld = useAppStore((s) => s.ikTargetWorld);
+  const ikWarning = useAppStore((s) => s.ikWarning);
+  const ikLastResult = useAppStore((s) => s.ikLastResult);
   const pickPointWorld = useAppStore((s) => s.pickPointWorld);
   const placePointWorld = useAppStore((s) => s.placePointWorld);
   const pickPlaceLiftHeightM = useAppStore((s) => s.pickPlaceLiftHeightM);
@@ -174,11 +311,17 @@ export function PickPlaceView() {
   const pickPlaceTimeSec = useAppStore((s) => s.pickPlaceTimeSec);
   const pickPlaceProfileType = useAppStore((s) => s.pickPlaceProfileType);
   const motorMaxRpmLimits = useAppStore((s) => s.motorMaxRpmLimits);
+  const pickPlaceJointAngleLimits = useAppStore((s) => s.pickPlaceJointAngleLimits);
+  const pickPlaceLimitPreview = useAppStore((s) => s.pickPlaceLimitPreview);
+  const pickPlaceAngleLimitSlots = useAppStore((s) => s.pickPlaceAngleLimitSlots);
+  const activeAngleLimitSlotId = useAppStore((s) => s.activeAngleLimitSlotId);
   const j4OrientationLockEnabled = useAppStore((s) => s.j4OrientationLockEnabled);
   const j4LockedAngleDeg = useAppStore((s) => s.j4LockedAngleDeg);
 
   const setPickPointWorld = useAppStore((s) => s.setPickPointWorld);
   const setPlacePointWorld = useAppStore((s) => s.setPlacePointWorld);
+  const setIkTargetWorld = useAppStore((s) => s.setIkTargetWorld);
+  const snapIkTargetToCurrentTcp = useAppStore((s) => s.snapIkTargetToCurrentTcp);
   const swapPickPlacePoints = useAppStore((s) => s.swapPickPlacePoints);
   const setPickFromCurrentTcp = useAppStore((s) => s.setPickFromCurrentTcp);
   const setPlaceFromCurrentTcp = useAppStore((s) => s.setPlaceFromCurrentTcp);
@@ -190,6 +333,61 @@ export function PickPlaceView() {
   const stopPickPlacePath = useAppStore((s) => s.stopPickPlacePath);
   const scrubPickPlacePath = useAppStore((s) => s.scrubPickPlacePath);
   const setMotorMaxRpmLimit = useAppStore((s) => s.setMotorMaxRpmLimit);
+  const setPickPlaceJointAngleLimit = useAppStore((s) => s.setPickPlaceJointAngleLimit);
+  const resetPickPlaceJointAngleLimits = useAppStore((s) => s.resetPickPlaceJointAngleLimits);
+  const setPickPlaceLimitPreview = useAppStore((s) => s.setPickPlaceLimitPreview);
+  const addAngleLimitSlot = useAppStore((s) => s.addAngleLimitSlot);
+  const saveCurrentAngleLimitsToSlot = useAppStore((s) => s.saveCurrentAngleLimitsToSlot);
+  const loadAngleLimitSlot = useAppStore((s) => s.loadAngleLimitSlot);
+  const renameAngleLimitSlot = useAppStore((s) => s.renameAngleLimitSlot);
+  const deleteAngleLimitSlot = useAppStore((s) => s.deleteAngleLimitSlot);
+  const setStatusMessage = useAppStore((s) => s.setStatusMessage);
+
+  const [renamingSlotId, setRenamingSlotId] = useState<string | null>(null);
+  const [slotNameDraft, setSlotNameDraft] = useState('');
+
+  const activeSlot = activeAngleLimitSlotId
+    ? pickPlaceAngleLimitSlots.find((sl) => sl.id === activeAngleLimitSlotId) ?? null
+    : null;
+
+  const dragCleanupRef = useRef<(() => void) | null>(null);
+
+  useEffect(() => {
+    return () => {
+      dragCleanupRef.current?.();
+      dragCleanupRef.current = null;
+      useAppStore.getState().setPickPlaceLimitPreview(null);
+    };
+  }, []);
+
+  const activeLimitCount = JOINT_ORDER.filter(
+    (jid) => pickPlaceJointAngleLimits[jid].enabled,
+  ).length;
+
+  const commitSliderRegenerate = () => {
+    const st = useAppStore.getState();
+    if (st.pickPlaceDirty && st.pickPlacePlan !== null) {
+      st.generatePickPlacePath();
+    }
+  };
+
+  const beginSliderDragPreview = (jid: JointId, bound: 'min' | 'max', angleDeg: number) => {
+    dragCleanupRef.current?.();
+    setPickPlaceLimitPreview({ jointId: jid, bound, angleDeg });
+    const endDrag = () => {
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+      dragCleanupRef.current = null;
+      useAppStore.getState().setPickPlaceLimitPreview(null);
+      commitSliderRegenerate();
+    };
+    window.addEventListener('pointerup', endDrag, { once: true });
+    window.addEventListener('pointercancel', endDrag, { once: true });
+    dragCleanupRef.current = () => {
+      window.removeEventListener('pointerup', endDrag);
+      window.removeEventListener('pointercancel', endDrag);
+    };
+  };
 
   const [liftDraft, setLiftDraft] = useState((pickPlaceLiftHeightM * M_TO_MM).toFixed(0));
   const [dwellDraft, setDwellDraft] = useState(pickPlaceDwellSec.toFixed(2));
@@ -208,6 +406,16 @@ export function PickPlaceView() {
   }, [pickPlaceDwellSec, editingField]);
 
   const disabled = cadStatus !== 'loaded';
+
+  const fk = useMemo(
+    () => computeForwardKinematics(components, joints, transmissions),
+    [components, joints, transmissions],
+  );
+  const tcpPose = useMemo(
+    () => computeEndEffectorWorldPose(components, fk.effectiveLocalTransforms, ikEndEffector),
+    [components, fk, ikEndEffector],
+  );
+  const tcpDisplayPos: Vec3 = tcpPose?.position ?? ikTargetWorld ?? [0, 0, 0];
 
   const activePose = useMemo(() => {
     if (!pickPlacePlan || !pickPlacePlan.valid) return null;
@@ -250,6 +458,64 @@ export function PickPlaceView() {
             <IconSwap size={10} />
             <span>Swap</span>
           </button>
+        </div>
+
+        <div className="pp-point-block">
+          <div className="pp-point-head">
+            <span className="pp-point-label">
+              <span className="pp-dot pp-dot-tcp" />
+              <span>Arm TCP (IK)</span>
+            </span>
+            <div className="pp-point-actions">
+              <button
+                type="button"
+                className="ik-branch-btn"
+                disabled={disabled || !tcpPose}
+                onClick={snapIkTargetToCurrentTcp}
+                title="Sync IK target marker to current arm TCP position"
+              >
+                Sync
+              </button>
+              <button
+                type="button"
+                className={`ik-branch-btn${pickPlaceGizmoTarget === 'tcp' ? ' active' : ''}`}
+                disabled={disabled || !ikEndEffector}
+                onClick={() =>
+                  setPickPlaceGizmoTarget(pickPlaceGizmoTarget === 'tcp' ? 'none' : 'tcp')
+                }
+                title="Toggle 3D IK gizmo to move arm TCP before starting path"
+              >
+                Gizmo
+              </button>
+            </div>
+          </div>
+          <PointInputs
+            valuesM={tcpDisplayPos}
+            disabled={disabled || !ikEndEffector}
+            ariaPrefix="Arm TCP"
+            onCommitM={(nextM) =>
+              setIkTargetWorld(nextM, {
+                solve: true,
+                multiStart: false,
+                animate: true,
+                isLiveDrag: false,
+              })
+            }
+          />
+          {ikWarning && (
+            <div
+              className={`ik-note ik-warn-banner${
+                ikLastResult?.status === 'singularity_blocked' ||
+                ikLastResult?.status === 'jump_blocked'
+                  ? ' ik-warn-critical'
+                  : ''
+              }`}
+              role="alert"
+              title={ikWarning}
+            >
+              {ikWarning}
+            </div>
+          )}
         </div>
 
         <div className="pp-point-block">
@@ -474,9 +740,9 @@ export function PickPlaceView() {
           <button
             type="button"
             className="btn-secondary btn-xs"
-            disabled={disabled || !pickPlacePlan?.valid}
-            onClick={() => stopPickPlacePath(true)}
-            title="Stop playback and return arm to trajectory start"
+            disabled={disabled || (!pickPlacePlaying && pickPlaceTimeSec <= 1e-4)}
+            onClick={() => stopPickPlacePath(false)}
+            title="Stop playback and hold arm at current position"
           >
             Stop
           </button>
@@ -564,6 +830,317 @@ export function PickPlaceView() {
             Set Pick &amp; Place points, then click Generate Path or Play to animate smoothly.
           </div>
         )}
+      </div>
+
+      {/* Full-width row: Per-Joint Angle Limits (Lower & Upper, Slider + Textbox) */}
+      <div className="ik-card pp-limits-card">
+        <div className="ik-card-head">
+          <span className="ik-card-title">Joint Angle Limits (°)</span>
+          <div className="pp-limits-head-right">
+            <span className="ik-meta-tag">
+              {activeLimitCount > 0 ? `${activeLimitCount} active` : 'Continuous'}
+            </span>
+            <button
+              type="button"
+              className="btn-primary btn-xxs btn-icon-label"
+              disabled={disabled}
+              onClick={() => saveCurrentAngleLimitsToSlot()}
+              title={
+                activeSlot
+                  ? `Save current limits to "${activeSlot.name}" (03_CONFIGURATIONS/joints/)`
+                  : 'Save current limits into a new slot (03_CONFIGURATIONS/joints/)'
+              }
+            >
+              <IconSave size={10} />
+              <span>Save</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xxs btn-icon-label"
+              disabled={disabled}
+              onClick={() => addAngleLimitSlot()}
+              title="Add a new slot with current joint angle limits"
+            >
+              <IconPlus size={10} />
+              <span>Slot</span>
+            </button>
+            <button
+              type="button"
+              className="btn-secondary btn-xxs"
+              disabled={disabled || activeLimitCount === 0}
+              onClick={() => resetPickPlaceJointAngleLimits()}
+              title="Disable all path joint angle limits and reset bounds to -180° / 180°"
+            >
+              Reset
+            </button>
+          </div>
+        </div>
+
+        <div className="pp-limits-grid">
+          {JOINT_ORDER.map((jid) => {
+            const lim = pickPlaceJointAngleLimits[jid];
+            const joint = joints[jid];
+            const hasSwept = Boolean(
+              pickPlacePlan?.valid && pickPlacePlan.activeJointIds.includes(jid),
+            );
+            const swept = hasSwept ? pickPlacePlan!.jointAngleStats[jid] : null;
+            const rangeText = swept
+              ? `${swept.minDeg.toFixed(0)}..${swept.maxDeg.toFixed(0)}°`
+              : joint.limits != null
+                ? 'Mech'
+                : 'Free';
+            const rangeTitle = swept
+              ? `Swept range across generated path: ${swept.minDeg.toFixed(1)}° to ${swept.maxDeg.toFixed(1)}°`
+              : joint.limits != null
+                ? `Mechanical limit active in Joint Editor (${((joint.limits.min * 180) / Math.PI).toFixed(0)}° to ${((joint.limits.max * 180) / Math.PI).toFixed(0)}°)`
+                : 'No path angle limit active (continuous)';
+
+            return (
+              <div
+                key={jid}
+                className={`pp-limit-cell${lim.enabled ? ' pp-limit-enabled' : ''}`}
+              >
+                <div className="pp-limit-cell-head">
+                  <label className="pp-limit-toggle" title={`Enable ${jid} angle limit for path generation`}>
+                    <input
+                      type="checkbox"
+                      disabled={disabled}
+                      checked={lim.enabled}
+                      aria-label={`Enable ${jid} angle limit`}
+                      onChange={(e) =>
+                        setPickPlaceJointAngleLimit(jid, { enabled: e.target.checked })
+                      }
+                    />
+                    <strong className="joint-id-mono">{jid}</strong>
+                    <span className="pp-limit-name">{joint.name}</span>
+                  </label>
+                  <span className="pp-limit-range" title={rangeTitle}>
+                    {rangeText}
+                  </span>
+                </div>
+
+                <div
+                  className={`pp-limit-row${
+                    pickPlaceLimitPreview?.jointId === jid &&
+                    pickPlaceLimitPreview?.bound === 'min'
+                      ? ' pp-limit-previewing'
+                      : ''
+                  }`}
+                >
+                  <span className="pp-limit-tag">Min</span>
+                  <input
+                    type="range"
+                    className="precision-slider"
+                    min={PATH_JOINT_ANGLE_SLIDER_MIN_DEG}
+                    max={PATH_JOINT_ANGLE_SLIDER_MAX_DEG}
+                    step={1}
+                    disabled={disabled}
+                    aria-label={`${jid} min angle limit slider`}
+                    value={lim.minDeg}
+                    onPointerDown={() => beginSliderDragPreview(jid, 'min', lim.minDeg)}
+                    onFocus={() =>
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'min', angleDeg: lim.minDeg })
+                    }
+                    onChange={(e) => {
+                      setPickPlaceJointAngleLimit(
+                        jid,
+                        { minDeg: Number(e.target.value) },
+                        { regenerate: false },
+                      );
+                      const enforced =
+                        useAppStore.getState().pickPlaceJointAngleLimits[jid].minDeg;
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'min', angleDeg: enforced });
+                    }}
+                    onKeyUp={commitSliderRegenerate}
+                    onBlur={() => {
+                      dragCleanupRef.current?.();
+                      dragCleanupRef.current = null;
+                      setPickPlaceLimitPreview(null);
+                      commitSliderRegenerate();
+                    }}
+                  />
+                  <AngleLimitInput
+                    jointId={jid}
+                    bound="Min"
+                    valueDeg={lim.minDeg}
+                    disabled={disabled}
+                    onPreviewStart={() =>
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'min', angleDeg: lim.minDeg })
+                    }
+                    onPreviewChange={(deg) =>
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'min', angleDeg: deg })
+                    }
+                    onPreviewEnd={() => setPickPlaceLimitPreview(null)}
+                    onCommit={(nextDeg) =>
+                      setPickPlaceJointAngleLimit(jid, { minDeg: nextDeg }, { regenerate: true })
+                    }
+                  />
+                </div>
+
+                <div
+                  className={`pp-limit-row${
+                    pickPlaceLimitPreview?.jointId === jid &&
+                    pickPlaceLimitPreview?.bound === 'max'
+                      ? ' pp-limit-previewing'
+                      : ''
+                  }`}
+                >
+                  <span className="pp-limit-tag">Max</span>
+                  <input
+                    type="range"
+                    className="precision-slider"
+                    min={PATH_JOINT_ANGLE_SLIDER_MIN_DEG}
+                    max={PATH_JOINT_ANGLE_SLIDER_MAX_DEG}
+                    step={1}
+                    disabled={disabled}
+                    aria-label={`${jid} max angle limit slider`}
+                    value={lim.maxDeg}
+                    onPointerDown={() => beginSliderDragPreview(jid, 'max', lim.maxDeg)}
+                    onFocus={() =>
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'max', angleDeg: lim.maxDeg })
+                    }
+                    onChange={(e) => {
+                      setPickPlaceJointAngleLimit(
+                        jid,
+                        { maxDeg: Number(e.target.value) },
+                        { regenerate: false },
+                      );
+                      const enforced =
+                        useAppStore.getState().pickPlaceJointAngleLimits[jid].maxDeg;
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'max', angleDeg: enforced });
+                    }}
+                    onKeyUp={commitSliderRegenerate}
+                    onBlur={() => {
+                      dragCleanupRef.current?.();
+                      dragCleanupRef.current = null;
+                      setPickPlaceLimitPreview(null);
+                      commitSliderRegenerate();
+                    }}
+                  />
+                  <AngleLimitInput
+                    jointId={jid}
+                    bound="Max"
+                    valueDeg={lim.maxDeg}
+                    disabled={disabled}
+                    onPreviewStart={() =>
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'max', angleDeg: lim.maxDeg })
+                    }
+                    onPreviewChange={(deg) =>
+                      setPickPlaceLimitPreview({ jointId: jid, bound: 'max', angleDeg: deg })
+                    }
+                    onPreviewEnd={() => setPickPlaceLimitPreview(null)}
+                    onCommit={(nextDeg) =>
+                      setPickPlaceJointAngleLimit(jid, { maxDeg: nextDeg }, { regenerate: true })
+                    }
+                  />
+                </div>
+              </div>
+            );
+          })}
+        </div>
+
+        <div className="pp-slots-bar" role="region" aria-label="Saved angle limit slots">
+          <span className="pp-slots-label">Slots</span>
+          <div className="pp-slots-list">
+            {pickPlaceAngleLimitSlots.length === 0 ? (
+              <span className="pp-slots-empty">
+                No saved slots — click Save or + Slot to store J1–J4 limits (saved to 03_CONFIGURATIONS/joints/).
+              </span>
+            ) : (
+              pickPlaceAngleLimitSlots.map((slot) => {
+                const isActive = slot.id === activeAngleLimitSlotId;
+                const isRenaming = slot.id === renamingSlotId;
+                return (
+                  <div
+                    key={slot.id}
+                    className={`pp-slot-chip${isActive ? ' pp-slot-active' : ''}`}
+                  >
+                    {isRenaming ? (
+                      <input
+                        type="text"
+                        className="pp-slot-rename-input"
+                        autoFocus
+                        aria-label={`Rename ${slot.name}`}
+                        value={slotNameDraft}
+                        onChange={(e) => setSlotNameDraft(e.target.value)}
+                        onBlur={() => {
+                          renameAngleLimitSlot(slot.id, slotNameDraft);
+                          setRenamingSlotId(null);
+                        }}
+                        onKeyDown={(e) => {
+                          if (e.key === 'Enter') {
+                            renameAngleLimitSlot(slot.id, slotNameDraft);
+                            setRenamingSlotId(null);
+                          } else if (e.key === 'Escape') {
+                            setRenamingSlotId(null);
+                          }
+                        }}
+                      />
+                    ) : (
+                      <button
+                        type="button"
+                        className="pp-slot-name-btn"
+                        disabled={disabled}
+                        onClick={() => loadAngleLimitSlot(slot.id)}
+                        onDoubleClick={() => {
+                          setRenamingSlotId(slot.id);
+                          setSlotNameDraft(slot.name);
+                        }}
+                        title={`${formatSlotLimitsSummary(slot)} (click to load, double-click to rename)`}
+                      >
+                        {slot.name}
+                      </button>
+                    )}
+                    <div className="pp-slot-actions">
+                      <button
+                        type="button"
+                        className="pp-slot-icon-btn"
+                        disabled={disabled}
+                        aria-label={`Save current limits to ${slot.name}`}
+                        title={`Overwrite "${slot.name}" with current limits`}
+                        onClick={() => saveCurrentAngleLimitsToSlot(slot.id)}
+                      >
+                        <IconSave size={10} />
+                      </button>
+                      <button
+                        type="button"
+                        className="pp-slot-icon-btn"
+                        aria-label={`Download ${slot.name}`}
+                        title={`Download "${slot.name}" as JSON`}
+                        onClick={() => {
+                          const filename = downloadAngleLimitSlot(slot);
+                          setStatusMessage(`Downloaded "${slot.name}" as ${filename}.`);
+                        }}
+                      >
+                        <IconDownload size={10} />
+                      </button>
+                      <button
+                        type="button"
+                        className="pp-slot-icon-btn pp-slot-delete"
+                        aria-label={`Delete ${slot.name}`}
+                        title={`Delete "${slot.name}"`}
+                        onClick={() => deleteAngleLimitSlot(slot.id)}
+                      >
+                        <IconTrash size={10} />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })
+            )}
+            <button
+              type="button"
+              className="pp-slot-add-btn"
+              disabled={disabled}
+              aria-label="Add new angle limit slot"
+              title="Add a new slot with current joint angle limits"
+              onClick={() => addAngleLimitSlot()}
+            >
+              <IconPlus size={10} />
+              <span>Add Slot</span>
+            </button>
+          </div>
+        </div>
       </div>
     </div>
   );

@@ -7,11 +7,21 @@ import {
   wouldCreateCycle,
 } from '../core/assembly/transforms';
 import {
+  ANGLE_LIMIT_SLOTS_REL_PATH,
+  createAngleLimitSlot,
+  listAngleLimitSlotsLocal,
+  loadAngleLimitSlotsFromDisk,
+  sanitizeLimitsRecord,
+  saveAngleLimitSlotsLocal,
+  syncAngleLimitSlotsToDisk,
+} from '../core/config/AngleLimitSlotsManager';
+import {
   applyConfigurationToManifest,
   checkConfigCompatibility,
   createConfiguration,
   deleteSavedConfig as deleteSavedConfigStorage,
   listSavedConfigs,
+  loadPickPlaceSession,
   saveAutosave,
   upsertSavedConfig,
 } from '../core/config/ConfigurationManager';
@@ -25,6 +35,7 @@ import {
 } from '../core/kinematics/InverseKinematicsSolver';
 import { planSmoothIkMotion } from '../core/kinematics/SingularityGuard';
 import {
+  createDefaultPathJointAngleLimits,
   createEmptyMotorRpm,
   createEmptyMotorRpmStats,
   DEFAULT_DWELL_SEC,
@@ -33,7 +44,10 @@ import {
   DEFAULT_MOTOR_MAX_RPM_LIMITS,
   DEFAULT_PICK_WORLD_M,
   DEFAULT_PLACE_WORLD_M,
+  doMotorAnglesMatch,
   evaluatePickPlacePlan,
+  PATH_JOINT_ANGLE_SLIDER_MAX_DEG,
+  PATH_JOINT_ANGLE_SLIDER_MIN_DEG,
   planPickAndPlace,
 } from '../core/trajectory/PickPlacePlanner';
 import {
@@ -72,12 +86,16 @@ import type {
   IkPitchMode,
   IkSolveResult,
   IkSolverMode,
+  JointAngleLimitPreview,
+  JointAngleLimitSlot,
   JointDef,
   JointId,
+  JointLimits,
   LocalTransform,
   MotionPanelTab,
   MotionProfileType,
   MotorRpmStats,
+  PathJointAngleLimit,
   PickPlaceGizmoTarget,
   PickPlacePlan,
   TransformMode,
@@ -166,6 +184,10 @@ export interface AppDataState {
   liveMotorRpm: Record<JointId, number>;
   motorRpmStats: Record<JointId, MotorRpmStats>;
   motorMaxRpmLimits: Record<JointId, number>;
+  pickPlaceJointAngleLimits: Record<JointId, PathJointAngleLimit>;
+  pickPlaceLimitPreview: JointAngleLimitPreview | null;
+  pickPlaceAngleLimitSlots: JointAngleLimitSlot[];
+  activeAngleLimitSlotId: string | null;
   hardwarePanelOpen: boolean;
   hardwareState: HardwareConnectionState;
   hardwareTransport: HardwareTransport;
@@ -312,6 +334,19 @@ export interface AppStore extends AppDataState {
   stepPickPlacePlayback: (dtSec: number) => void;
   resetMotorRpmStats: () => void;
   setMotorMaxRpmLimit: (id: JointId, maxRpm: number) => void;
+  setPickPlaceJointAngleLimit: (
+    id: JointId,
+    patch: Partial<PathJointAngleLimit>,
+    options?: { regenerate?: boolean },
+  ) => void;
+  resetPickPlaceJointAngleLimits: () => void;
+  setPickPlaceLimitPreview: (preview: JointAngleLimitPreview | null) => void;
+  hydrateAngleLimitSlotsFromDisk: () => Promise<void>;
+  addAngleLimitSlot: (name?: string) => JointAngleLimitSlot;
+  saveCurrentAngleLimitsToSlot: (slotId?: string) => JointAngleLimitSlot;
+  loadAngleLimitSlot: (slotId: string) => void;
+  renameAngleLimitSlot: (slotId: string, name: string) => void;
+  deleteAngleLimitSlot: (slotId: string) => void;
 
   // ESP32-C6 live hardware telemetry & control
   setHardwarePanelOpen: (open: boolean) => void;
@@ -399,6 +434,8 @@ export function createInitialState(): AppDataState {
     },
   };
 
+  const savedPp = loadPickPlaceSession();
+
   return {
     cameraMode: 'perspective',
     showGrid: true,
@@ -439,22 +476,28 @@ export function createInitialState(): AppDataState {
     ikLastResult: null,
     ikWarning: null,
     ikTrajectory: null,
-    pickPointWorld: [...DEFAULT_PICK_WORLD_M],
-    placePointWorld: [...DEFAULT_PLACE_WORLD_M],
-    pickPlaceLiftHeightM: DEFAULT_LIFT_HEIGHT_M,
-    pickPlaceDwellSec: DEFAULT_DWELL_SEC,
-    pickPlaceSpeedScale: 1.0,
-    pickPlaceReturnToApproach: true,
-    pickPlaceLoop: false,
+    pickPointWorld: savedPp ? [...savedPp.pickPointWorld] : [...DEFAULT_PICK_WORLD_M],
+    placePointWorld: savedPp ? [...savedPp.placePointWorld] : [...DEFAULT_PLACE_WORLD_M],
+    pickPlaceLiftHeightM: savedPp ? savedPp.liftHeightM : DEFAULT_LIFT_HEIGHT_M,
+    pickPlaceDwellSec: savedPp ? savedPp.dwellSec : DEFAULT_DWELL_SEC,
+    pickPlaceSpeedScale: savedPp ? savedPp.speedScale : 1.0,
+    pickPlaceReturnToApproach: savedPp ? savedPp.returnToApproach : true,
+    pickPlaceLoop: savedPp ? savedPp.loop : false,
     pickPlaceGizmoTarget: 'none',
     pickPlacePlan: null,
     pickPlaceDirty: true,
     pickPlacePlaying: false,
     pickPlaceTimeSec: 0,
-    pickPlaceProfileType: 'scurve',
+    pickPlaceProfileType: savedPp ? savedPp.profileType : 'scurve',
     liveMotorRpm: createEmptyMotorRpm(),
     motorRpmStats: createEmptyMotorRpmStats(),
-    motorMaxRpmLimits: { ...DEFAULT_MOTOR_MAX_RPM_LIMITS },
+    motorMaxRpmLimits: savedPp
+      ? { ...savedPp.motorMaxRpmLimits }
+      : { ...DEFAULT_MOTOR_MAX_RPM_LIMITS },
+    pickPlaceJointAngleLimits: createDefaultPathJointAngleLimits(),
+    pickPlaceLimitPreview: null,
+    pickPlaceAngleLimitSlots: listAngleLimitSlotsLocal(),
+    activeAngleLimitSlotId: null,
     hardwarePanelOpen: false,
     hardwareState: 'disconnected',
     hardwareTransport: 'serial',
@@ -529,6 +572,22 @@ function updateMotorRpmTracking(
     }
   }
   return changed ? next : prevStats;
+}
+
+function buildActiveJointAngleLimitsMap(
+  limits: Record<JointId, PathJointAngleLimit>,
+): Partial<Record<JointId, JointLimits | null>> {
+  const jointAngleLimits: Partial<Record<JointId, JointLimits | null>> = {};
+  for (const jid of JOINT_ORDER) {
+    const lim = limits[jid];
+    if (lim && lim.enabled) {
+      jointAngleLimits[jid] = {
+        min: (lim.minDeg * Math.PI) / 180,
+        max: (lim.maxDeg * Math.PI) / 180,
+      };
+    }
+  }
+  return jointAngleLimits;
 }
 
 function applyJ4LockIfEnabled(
@@ -949,6 +1008,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikWarning: null,
         ikTrajectory: null,
         ikLastBranchKey: null,
+        pickPlaceDirty: true,
+        pickPlacePlaying: false,
+        pickPlaceTimeSec: 0,
         isDirty: true,
         statusMessage: targetId
           ? `Reset ${targetId} to CAD centreline.`
@@ -1023,6 +1085,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikLastResult: null,
         ikTrajectory: null,
         pickPlacePlaying: false,
+        pickPlaceDirty: true,
+        pickPlaceTimeSec: 0,
+        pickPlaceLimitPreview: null,
       };
     }),
 
@@ -1069,6 +1134,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikLastResult: null,
         ikTrajectory: null,
         pickPlacePlaying: false,
+        pickPlaceDirty: true,
+        pickPlaceTimeSec: 0,
+        pickPlaceLimitPreview: null,
       };
     }),
 
@@ -1155,6 +1223,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         pickPlacePlaying: false,
         pickPlaceDirty: true,
         pickPlaceTimeSec: 0,
+        pickPlaceLimitPreview: null,
         liveMotorRpm: createEmptyMotorRpm(),
         motorRpmStats: createEmptyMotorRpmStats(),
       };
@@ -1200,6 +1269,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         jointWarnings: locked.warnings,
         ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
         ikLastResult: null,
+        pickPlaceDirty: true,
+        pickPlaceTimeSec: 0,
         liveMotorRpm: nextRpm,
         motorRpmStats: updateMotorRpmTracking(s.motorRpmStats, nextRpm),
       };
@@ -1208,8 +1279,13 @@ export const useAppStore = create<AppStore>((set, get) => ({
   setMotionTab: (motionTab) =>
     set((s) => {
       const nextGizmo = motionTab === 'path' ? s.pickPlaceGizmoTarget : 'none';
+      const nextPreview = motionTab === 'path' ? s.pickPlaceLimitPreview : null;
       if (motionTab !== 'ik') {
-        return { motionTab, pickPlaceGizmoTarget: nextGizmo };
+        return {
+          motionTab,
+          pickPlaceGizmoTarget: nextGizmo,
+          pickPlaceLimitPreview: nextPreview,
+        };
       }
       let ee = s.ikEndEffector;
       if (!ee || !s.components[ee.componentId]) {
@@ -1219,6 +1295,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       return {
         motionTab,
         pickPlaceGizmoTarget: 'none',
+        pickPlaceLimitPreview: null,
         ikEndEffector: ee,
         ikTargetWorld: targetWorld ?? s.ikTargetWorld,
       };
@@ -1530,6 +1607,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
         runningJoints: { J1: false, J2: false, J3: false, J4: false },
         pickPlacePlaying: false,
+        pickPlaceDirty: true,
+        pickPlaceTimeSec: 0,
+        pickPlaceLimitPreview: null,
       });
       return plan.result;
     }
@@ -1555,11 +1635,15 @@ export const useAppStore = create<AppStore>((set, get) => ({
       ikTrajectory: null,
       ikLastBranchKey: plan.chosenBranchKey ?? s.ikLastBranchKey,
       pickPlacePlaying: false,
+      pickPlaceDirty: true,
+      pickPlaceTimeSec: 0,
+      pickPlaceLimitPreview: null,
     });
     return plan.result;
   },
 
-  stepIkTrajectory: (dtSec) =>
+  stepIkTrajectory: (dtSec) => {
+    let finishedTrajectory = false;
     set((s) => {
       const traj = s.ikTrajectory;
       if (!traj || traj.waypoints.length < 2) {
@@ -1604,9 +1688,12 @@ export const useAppStore = create<AppStore>((set, get) => ({
             nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: m };
           }
         }
+        finishedTrajectory = true;
         return {
           joints: nextJoints,
           ikTrajectory: null,
+          pickPlaceDirty: true,
+          pickPlaceTimeSec: 0,
           liveMotorRpm: createEmptyMotorRpm(),
         };
       }
@@ -1635,10 +1722,19 @@ export const useAppStore = create<AppStore>((set, get) => ({
           segmentIndex: segIdx,
           segmentProgress: segProg,
         },
+        pickPlaceDirty: true,
+        pickPlaceTimeSec: 0,
         liveMotorRpm: nextRpm,
         motorRpmStats: updateMotorRpmTracking(s.motorRpmStats, nextRpm),
       };
-    }),
+    });
+    if (finishedTrajectory) {
+      const after = get();
+      if (after.motionTab === 'path' && after.pickPlacePlan !== null) {
+        after.generatePickPlacePath();
+      }
+    }
+  },
 
   cancelIkTrajectory: () => set({ ikTrajectory: null }),
   clearIkWarning: () => set({ ikWarning: null }),
@@ -1749,10 +1845,31 @@ export const useAppStore = create<AppStore>((set, get) => ({
   },
 
   setPickPlaceGizmoTarget: (target) =>
-    set((s) => ({
-      pickPlaceGizmoTarget: target,
-      ikEnabled: target !== 'none' ? false : s.ikEnabled,
-    })),
+    set((s) => {
+      if (target === 'tcp') {
+        const ee =
+          s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+            ? s.ikEndEffector
+            : getDefaultEndEffector(s.components, s.joints, s.transmissions);
+        const liveTcp = computeTcpWorld(s.components, s.joints, s.transmissions, ee);
+        return {
+          pickPlaceGizmoTarget: 'tcp',
+          ikEnabled: false,
+          ikEndEffector: ee,
+          ikTargetWorld: liveTcp ?? s.ikTargetWorld,
+          ikLastResult: null,
+          ikWarning: null,
+          ikTrajectory: null,
+          pickPlacePlaying: false,
+          pickPlaceLimitPreview: null,
+          runningJoints: { J1: false, J2: false, J3: false, J4: false },
+        };
+      }
+      return {
+        pickPlaceGizmoTarget: target,
+        ikEnabled: target !== 'none' ? false : s.ikEnabled,
+      };
+    }),
 
   generatePickPlacePath: () => {
     const s = get();
@@ -1761,6 +1878,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ? s.ikEndEffector
         : getDefaultEndEffector(s.components, s.joints, s.transmissions);
     if (!ee) return null;
+
+    const jointAngleLimits = buildActiveJointAngleLimitsMap(s.pickPlaceJointAngleLimits);
 
     const plan = planPickAndPlace({
       placements: s.components,
@@ -1783,6 +1902,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
       enforceSafePosture: s.safePostureEnabled,
       profileType: s.pickPlaceProfileType,
       motorMaxRpmLimits: s.motorMaxRpmLimits,
+      jointAngleLimits,
     });
 
     set({
@@ -1791,13 +1911,38 @@ export const useAppStore = create<AppStore>((set, get) => ({
       pickPlaceDirty: false,
       pickPlacePlaying: false,
       pickPlaceTimeSec: 0,
+      ikTrajectory: null,
+      runningJoints: { J1: false, J2: false, J3: false, J4: false },
     });
     return plan;
   },
 
   playPickPlacePath: () => {
     let s = get();
-    if (!s.pickPlacePlan || !s.pickPlacePlan.valid || s.pickPlaceDirty) {
+    let needsRegen = !s.pickPlacePlan || !s.pickPlacePlan.valid || s.pickPlaceDirty;
+    if (!needsRegen && s.pickPlacePlan && s.pickPlacePlan.valid) {
+      if (s.pickPlaceTimeSec >= s.pickPlacePlan.totalDurationSec - 1e-4) {
+        needsRegen = !doMotorAnglesMatch(
+          s.joints,
+          s.pickPlacePlan.startMotorAnglesRad,
+          s.transmissions,
+          s.pickPlacePlan.activeJointIds,
+        );
+      } else {
+        const expected = evaluatePickPlacePlan(
+          s.pickPlacePlan,
+          s.pickPlaceTimeSec,
+        ).motorAnglesRad;
+        needsRegen = !doMotorAnglesMatch(
+          s.joints,
+          expected,
+          s.transmissions,
+          s.pickPlacePlan.activeJointIds,
+        );
+      }
+    }
+
+    if (needsRegen) {
       const generated = get().generatePickPlacePath();
       if (!generated || !generated.valid) return;
       s = get();
@@ -1809,6 +1954,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set({
       pickPlaceTimeSec: restartFromZero ? 0 : s.pickPlaceTimeSec,
       pickPlacePlaying: true,
+      pickPlaceGizmoTarget: s.pickPlaceGizmoTarget === 'tcp' ? 'none' : s.pickPlaceGizmoTarget,
+      pickPlaceLimitPreview: null,
       runningJoints: { J1: false, J2: false, J3: false, J4: false },
       ikTrajectory: null,
     });
@@ -1817,12 +1964,14 @@ export const useAppStore = create<AppStore>((set, get) => ({
   pausePickPlacePath: () =>
     set({ pickPlacePlaying: false, liveMotorRpm: createEmptyMotorRpm() }),
 
-  stopPickPlacePath: (resetToStart = true) =>
+  stopPickPlacePath: (resetToStart = false) =>
     set((s) => {
-      if (!resetToStart || !s.pickPlacePlan || !s.pickPlacePlan.valid) {
+      if (!resetToStart || !s.pickPlacePlan || !s.pickPlacePlan.valid || s.pickPlaceDirty) {
         return {
           pickPlacePlaying: false,
           pickPlaceTimeSec: 0,
+          pickPlaceDirty: true,
+          pickPlaceLimitPreview: null,
           liveMotorRpm: createEmptyMotorRpm(),
         };
       }
@@ -1849,6 +1998,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikTargetWorld: syncIkTargetToTcp(s, s.components, locked.joints, s.transmissions),
         pickPlacePlaying: false,
         pickPlaceTimeSec: 0,
+        pickPlaceLimitPreview: null,
         liveMotorRpm: createEmptyMotorRpm(),
       };
     }),
@@ -1857,7 +2007,11 @@ export const useAppStore = create<AppStore>((set, get) => ({
     set((s) => {
       const plan = s.pickPlacePlan;
       if (!plan || !plan.valid) {
-        return { pickPlacePlaying: false, liveMotorRpm: createEmptyMotorRpm() };
+        return {
+          pickPlacePlaying: false,
+          pickPlaceLimitPreview: null,
+          liveMotorRpm: createEmptyMotorRpm(),
+        };
       }
       const evalPose = evaluatePickPlacePlan(plan, timeSec);
       const nextJoints = { ...s.joints };
@@ -1875,6 +2029,7 @@ export const useAppStore = create<AppStore>((set, get) => ({
         ikTargetWorld: syncIkTargetToTcp(s, s.components, nextJoints, s.transmissions),
         pickPlacePlaying: false,
         pickPlaceTimeSec: evalPose.clampedTimeSec,
+        pickPlaceLimitPreview: null,
         liveMotorRpm: createEmptyMotorRpm(),
       };
     }),
@@ -1893,21 +2048,77 @@ export const useAppStore = create<AppStore>((set, get) => ({
       }
 
       const safeDt = Math.min(Math.max(dtSec, 0), 0.05) * s.pickPlaceSpeedScale;
+      let activePlan = plan;
       let nextTime = s.pickPlaceTimeSec + safeDt;
       let stillPlaying = true;
       if (nextTime >= totalDur) {
         if (s.pickPlaceLoop) {
-          nextTime = nextTime % totalDur;
+          const endPose = evaluatePickPlacePlan(plan, totalDur);
+          const endJoints = { ...s.joints };
+          for (const jid of plan.activeJointIds) {
+            const m = endPose.motorAnglesRad[jid];
+            if (m !== undefined && Number.isFinite(m)) {
+              endJoints[jid] = { ...endJoints[jid], motorAngleRad: m };
+            }
+          }
+          if (
+            doMotorAnglesMatch(
+              endJoints,
+              plan.startMotorAnglesRad,
+              s.transmissions,
+              plan.activeJointIds,
+            )
+          ) {
+            nextTime = nextTime % totalDur;
+          } else {
+            const overflow = nextTime - totalDur;
+            const ee =
+              s.ikEndEffector && s.components[s.ikEndEffector.componentId]
+                ? s.ikEndEffector
+                : getDefaultEndEffector(s.components, endJoints, s.transmissions);
+            const loopPlan = ee
+              ? planPickAndPlace({
+                  placements: s.components,
+                  joints: endJoints,
+                  transmissions: s.transmissions,
+                  endEffector: ee,
+                  pickWorld: s.pickPointWorld,
+                  placeWorld: s.placePointWorld,
+                  liftHeightM: s.pickPlaceLiftHeightM,
+                  dwellSec: s.pickPlaceDwellSec,
+                  returnToApproach: s.pickPlaceReturnToApproach,
+                  motionLimits: DEFAULT_MOTION_LIMITS,
+                  solverMode: s.ikSolverMode,
+                  pitchMode: s.ikPitchMode,
+                  targetPitchRad: (s.ikTargetPitchDeg * Math.PI) / 180,
+                  branchPreference: s.ikBranchPreference,
+                  preferredBranchKey: s.ikLastBranchKey,
+                  j4LockEnabled: s.j4OrientationLockEnabled,
+                  j4LockedAngleDeg: s.j4LockedAngleDeg,
+                  enforceSafePosture: s.safePostureEnabled,
+                  profileType: s.pickPlaceProfileType,
+                  motorMaxRpmLimits: s.motorMaxRpmLimits,
+                  jointAngleLimits: buildActiveJointAngleLimitsMap(s.pickPlaceJointAngleLimits),
+                })
+              : null;
+            if (loopPlan && loopPlan.valid && loopPlan.totalDurationSec > 1e-6) {
+              activePlan = loopPlan;
+              nextTime = overflow % loopPlan.totalDurationSec;
+            } else {
+              nextTime = totalDur;
+              stillPlaying = false;
+            }
+          }
         } else {
           nextTime = totalDur;
           stillPlaying = false;
         }
       }
 
-      const evalPose = evaluatePickPlacePlan(plan, nextTime);
+      const evalPose = evaluatePickPlacePlan(activePlan, nextTime);
       const nextJoints = { ...s.joints };
       const nextWarnings = { ...s.jointWarnings };
-      for (const jid of plan.activeJointIds) {
+      for (const jid of activePlan.activeJointIds) {
         const m = evalPose.motorAnglesRad[jid];
         if (m !== undefined && Number.isFinite(m)) {
           nextJoints[jid] = { ...nextJoints[jid], motorAngleRad: m };
@@ -1928,6 +2139,8 @@ export const useAppStore = create<AppStore>((set, get) => ({
         joints: nextJoints,
         jointWarnings: nextWarnings,
         ikTargetWorld: syncIkTargetToTcp(s, s.components, nextJoints, s.transmissions),
+        pickPlacePlan: activePlan,
+        pickPlaceDirty: false,
         pickPlaceTimeSec: evalPose.clampedTimeSec,
         pickPlacePlaying: stillPlaying,
         liveMotorRpm: scaledRpm,
@@ -1958,6 +2171,196 @@ export const useAppStore = create<AppStore>((set, get) => ({
     if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
       get().generatePickPlacePath();
     }
+  },
+
+  setPickPlaceJointAngleLimit: (id, patch, options) => {
+    const clampDeg = (v: number) =>
+      Math.max(PATH_JOINT_ANGLE_SLIDER_MIN_DEG, Math.min(PATH_JOINT_ANGLE_SLIDER_MAX_DEG, v));
+    set((s) => {
+      const prev = s.pickPlaceJointAngleLimits[id];
+      const hasMin = patch.minDeg !== undefined && Number.isFinite(patch.minDeg);
+      const hasMax = patch.maxDeg !== undefined && Number.isFinite(patch.maxDeg);
+      let nextMin = hasMin ? clampDeg(patch.minDeg!) : prev.minDeg;
+      let nextMax = hasMax ? clampDeg(patch.maxDeg!) : prev.maxDeg;
+
+      if (hasMin && !hasMax) {
+        nextMin = Math.min(nextMin, nextMax - 1);
+      } else if (!hasMin && hasMax) {
+        nextMax = Math.max(nextMax, nextMin + 1);
+      } else if (hasMin && hasMax && nextMin >= nextMax) {
+        if (nextMin <= PATH_JOINT_ANGLE_SLIDER_MAX_DEG - 1) {
+          nextMax = nextMin + 1;
+        } else {
+          nextMin = nextMax - 1;
+        }
+      }
+
+      const nextEnabled =
+        patch.enabled !== undefined
+          ? patch.enabled
+          : hasMin || hasMax
+            ? true
+            : prev.enabled;
+
+      return {
+        pickPlaceJointAngleLimits: {
+          ...s.pickPlaceJointAngleLimits,
+          [id]: {
+            enabled: nextEnabled,
+            minDeg: nextMin,
+            maxDeg: nextMax,
+          },
+        },
+        pickPlaceDirty: true,
+        pickPlacePlaying: false,
+        liveMotorRpm: createEmptyMotorRpm(),
+      };
+    });
+    if ((options?.regenerate ?? true) && get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  resetPickPlaceJointAngleLimits: () => {
+    set({
+      pickPlaceJointAngleLimits: createDefaultPathJointAngleLimits(),
+      pickPlaceLimitPreview: null,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+    });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  setPickPlaceLimitPreview: (preview) => {
+    if (!preview || !Number.isFinite(preview.angleDeg)) {
+      set({ pickPlaceLimitPreview: null });
+      return;
+    }
+    set({
+      pickPlaceLimitPreview: preview,
+      pickPlacePlaying: false,
+      runningJoints: { J1: false, J2: false, J3: false, J4: false },
+      liveMotorRpm: createEmptyMotorRpm(),
+    });
+  },
+
+  hydrateAngleLimitSlotsFromDisk: async () => {
+    const res = await loadAngleLimitSlotsFromDisk();
+    if (!res.ok) return;
+    if (res.exists) {
+      saveAngleLimitSlotsLocal(res.slots);
+      set((s) => ({
+        pickPlaceAngleLimitSlots: res.slots,
+        activeAngleLimitSlotId:
+          s.activeAngleLimitSlotId && res.slots.some((sl) => sl.id === s.activeAngleLimitSlotId)
+            ? s.activeAngleLimitSlotId
+            : null,
+      }));
+    } else {
+      const current = get().pickPlaceAngleLimitSlots;
+      if (current.length > 0) {
+        void syncAngleLimitSlotsToDisk(current);
+      }
+    }
+  },
+
+  addAngleLimitSlot: (name) => {
+    const s = get();
+    const slot = createAngleLimitSlot(
+      s.pickPlaceJointAngleLimits,
+      s.pickPlaceAngleLimitSlots,
+      name,
+    );
+    const nextSlots = [...s.pickPlaceAngleLimitSlots, slot];
+    saveAngleLimitSlotsLocal(nextSlots);
+    void syncAngleLimitSlotsToDisk(nextSlots);
+    set({
+      pickPlaceAngleLimitSlots: nextSlots,
+      activeAngleLimitSlotId: slot.id,
+      statusMessage: `Saved angle limits to "${slot.name}" (${ANGLE_LIMIT_SLOTS_REL_PATH}).`,
+    });
+    return slot;
+  },
+
+  saveCurrentAngleLimitsToSlot: (slotId) => {
+    const s = get();
+    const targetId = slotId ?? s.activeAngleLimitSlotId;
+    const idx = targetId
+      ? s.pickPlaceAngleLimitSlots.findIndex((sl) => sl.id === targetId)
+      : -1;
+    if (idx < 0) {
+      return get().addAngleLimitSlot();
+    }
+    const updated: JointAngleLimitSlot = {
+      ...s.pickPlaceAngleLimitSlots[idx],
+      updatedAt: new Date().toISOString(),
+      limits: sanitizeLimitsRecord(s.pickPlaceJointAngleLimits),
+    };
+    const nextSlots = [...s.pickPlaceAngleLimitSlots];
+    nextSlots[idx] = updated;
+    saveAngleLimitSlotsLocal(nextSlots);
+    void syncAngleLimitSlotsToDisk(nextSlots);
+    set({
+      pickPlaceAngleLimitSlots: nextSlots,
+      activeAngleLimitSlotId: updated.id,
+      statusMessage: `Updated "${updated.name}" (${ANGLE_LIMIT_SLOTS_REL_PATH}).`,
+    });
+    return updated;
+  },
+
+  loadAngleLimitSlot: (slotId) => {
+    const s = get();
+    const slot = s.pickPlaceAngleLimitSlots.find((sl) => sl.id === slotId);
+    if (!slot) return;
+    set({
+      pickPlaceJointAngleLimits: sanitizeLimitsRecord(slot.limits),
+      activeAngleLimitSlotId: slot.id,
+      pickPlaceLimitPreview: null,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      liveMotorRpm: createEmptyMotorRpm(),
+      statusMessage: `Loaded angle limits from "${slot.name}".`,
+    });
+    if (get().motionTab === 'path' && get().pickPlacePlan !== null) {
+      get().generatePickPlacePath();
+    }
+  },
+
+  renameAngleLimitSlot: (slotId, name) => {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const s = get();
+    const idx = s.pickPlaceAngleLimitSlots.findIndex((sl) => sl.id === slotId);
+    if (idx < 0) return;
+    const nextSlots = [...s.pickPlaceAngleLimitSlots];
+    nextSlots[idx] = {
+      ...nextSlots[idx],
+      name: trimmed,
+      updatedAt: new Date().toISOString(),
+    };
+    saveAngleLimitSlotsLocal(nextSlots);
+    void syncAngleLimitSlotsToDisk(nextSlots);
+    set({
+      pickPlaceAngleLimitSlots: nextSlots,
+    });
+  },
+
+  deleteAngleLimitSlot: (slotId) => {
+    const s = get();
+    const target = s.pickPlaceAngleLimitSlots.find((sl) => sl.id === slotId);
+    if (!target) return;
+    const nextSlots = s.pickPlaceAngleLimitSlots.filter((sl) => sl.id !== slotId);
+    saveAngleLimitSlotsLocal(nextSlots);
+    void syncAngleLimitSlotsToDisk(nextSlots);
+    set({
+      pickPlaceAngleLimitSlots: nextSlots,
+      activeAngleLimitSlotId:
+        s.activeAngleLimitSlotId === slotId ? null : s.activeAngleLimitSlotId,
+      statusMessage: `Deleted angle limit slot "${target.name}".`,
+    });
   },
 
   setHardwarePanelOpen: (hardwarePanelOpen) => set({ hardwarePanelOpen }),
@@ -2105,6 +2508,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
         nextEe,
       ),
       ikLastResult: null,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      pickPlaceTimeSec: 0,
       activeConfigId: config.id,
       activeConfigName: config.name,
       isDirty: false,
@@ -2140,6 +2546,9 @@ export const useAppStore = create<AppStore>((set, get) => ({
       joints: applied.joints,
       transmissions: applied.transmissions,
       ikLastResult: null,
+      pickPlaceDirty: true,
+      pickPlacePlaying: false,
+      pickPlaceTimeSec: 0,
       activeConfigId: config.id,
       activeConfigName: config.name,
       isDirty: false,

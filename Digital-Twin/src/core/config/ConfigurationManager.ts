@@ -16,12 +16,27 @@ import type {
   ConfigCompatibilityReport,
   JointDef,
   JointId,
+  MotionProfileType,
   TransmissionDef,
+  Vec3,
 } from '../types';
 
 export const CONFIG_SCHEMA_VERSION = 1;
 export const AUTOSAVE_KEY = 'digital_twin.autosave.v2';
 export const SAVED_LIST_KEY = 'digital_twin.configs.v1';
+export const PICK_PLACE_SESSION_KEY = 'digital_twin.pick_place_session.v1';
+
+export interface PickPlaceSessionState {
+  pickPointWorld: Vec3;
+  placePointWorld: Vec3;
+  liftHeightM: number;
+  dwellSec: number;
+  speedScale: number;
+  returnToApproach: boolean;
+  loop: boolean;
+  profileType: MotionProfileType;
+  motorMaxRpmLimits: Record<JointId, number>;
+}
 
 const JOINT_IDS: JointId[] = ['J1', 'J2', 'J3', 'J4'];
 
@@ -434,4 +449,84 @@ export function deleteSavedConfig(id: string): AppConfiguration[] {
   const next = listSavedConfigs().filter((c) => c.id !== id);
   writeSavedConfigs(next);
   return next;
+}
+
+function isValidVec3(v: unknown): v is Vec3 {
+  return (
+    Array.isArray(v) &&
+    v.length === 3 &&
+    typeof v[0] === 'number' &&
+    typeof v[1] === 'number' &&
+    typeof v[2] === 'number' &&
+    Number.isFinite(v[0]) &&
+    Number.isFinite(v[1]) &&
+    Number.isFinite(v[2])
+  );
+}
+
+export function savePickPlaceSession(session: PickPlaceSessionState): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.setItem(PICK_PLACE_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Ignore quota/storage errors in restricted browsers
+  }
+}
+
+export function loadPickPlaceSession(): PickPlaceSessionState | null {
+  const storage = getStorage();
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(PICK_PLACE_SESSION_KEY);
+    if (!raw) return null;
+    const obj = JSON.parse(raw) as Record<string, unknown>;
+    if (!obj || typeof obj !== 'object' || Array.isArray(obj)) return null;
+    if (!isValidVec3(obj.pickPointWorld) || !isValidVec3(obj.placePointWorld)) return null;
+    if (
+      typeof obj.liftHeightM !== 'number' ||
+      !Number.isFinite(obj.liftHeightM) ||
+      typeof obj.dwellSec !== 'number' ||
+      !Number.isFinite(obj.dwellSec) ||
+      typeof obj.speedScale !== 'number' ||
+      !Number.isFinite(obj.speedScale) ||
+      typeof obj.returnToApproach !== 'boolean' ||
+      typeof obj.loop !== 'boolean'
+    ) {
+      return null;
+    }
+    if (obj.profileType !== 'scurve' && obj.profileType !== 'trapezoidal') return null;
+    const rawLimits = obj.motorMaxRpmLimits;
+    if (!rawLimits || typeof rawLimits !== 'object' || Array.isArray(rawLimits)) return null;
+    const limitsObj = rawLimits as Record<string, unknown>;
+    const motorMaxRpmLimits: Record<JointId, number> = { J1: 180, J2: 250, J3: 250, J4: 60 };
+    for (const jid of JOINT_IDS) {
+      const val = limitsObj[jid];
+      if (typeof val !== 'number' || !Number.isFinite(val)) return null;
+      motorMaxRpmLimits[jid] = Math.max(5, Math.min(600, val));
+    }
+    return {
+      pickPointWorld: [obj.pickPointWorld[0], obj.pickPointWorld[1], obj.pickPointWorld[2]],
+      placePointWorld: [obj.placePointWorld[0], obj.placePointWorld[1], obj.placePointWorld[2]],
+      liftHeightM: Math.max(0.01, Math.min(0.25, obj.liftHeightM)),
+      dwellSec: Math.max(0, Math.min(3.0, obj.dwellSec)),
+      speedScale: Math.max(0.25, Math.min(2.5, obj.speedScale)),
+      returnToApproach: obj.returnToApproach,
+      loop: obj.loop,
+      profileType: obj.profileType,
+      motorMaxRpmLimits,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function clearPickPlaceSession(): void {
+  const storage = getStorage();
+  if (!storage) return;
+  try {
+    storage.removeItem(PICK_PLACE_SESSION_KEY);
+  } catch {
+    // Ignore
+  }
 }

@@ -256,6 +256,30 @@ describe('AnalyticalIk4Dof (rev_C R⊥R∥R∥R)', () => {
     expect(resClamped.clampedJointIds.length).toBeGreaterThan(0);
   });
 
+  it('selects wrapped 2πk in-range representative when joint limits are shifted (e.g. [0°, 360°])', () => {
+    const { placements, joints, transmissions } = loadAssembly(REV_C_PATH);
+    const sample = fkTargetAndPitch(placements, joints, transmissions, [-45, -20, 40, -15]);
+    const shiftedJoints = {
+      ...joints,
+      J1: { ...joints.J1, limits: { min: 0, max: 360 * DEG } },
+    };
+
+    const res = solveAnalytical4DofIk({
+      placements,
+      joints: shiftedJoints,
+      transmissions,
+      endEffector: GRIPPER_EE,
+      targetPositionWorld: sample.position,
+      options: { pitchMode: 'fixed', targetPitchRad: sample.toolPitchRad },
+    });
+
+    expect(res.status).toBe('reached');
+    expect(res.positionErrorM).toBeLessThan(0.0005);
+    const j1Out = res.solvedOutputAnglesRad.J1!;
+    expect(j1Out).toBeGreaterThanOrEqual(-1e-5);
+    expect(j1Out).toBeLessThanOrEqual(360 * DEG + 1e-5);
+  });
+
   it('returns multiple exact branches and honors explicit branch indices', () => {
     const { placements, joints, transmissions } = loadAssembly(REV_C_PATH);
     const sample = fkTargetAndPitch(placements, joints, transmissions, [25, -20, 40, -15]);
